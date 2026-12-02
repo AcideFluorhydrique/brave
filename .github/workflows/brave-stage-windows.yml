@@ -103,17 +103,23 @@ jobs:
           Write-Host "after"
           Show-Disk
 
+      # Git bash 的 tar 看到 D: 會把它當遠端主機（Cannot connect to D:）。
+      # windows-latest 的 RUNNER_TEMP 在 D:，所以這步用 PowerShell 解 zip。
       - name: Install zstd
+        shell: pwsh
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/zstd.zip" -L \
-            https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-v1.5.6-win64.zip
-          mkdir -p "$RUNNER_TEMP/zstd"
-          tar -xf "$RUNNER_TEMP/zstd.zip" -C "$RUNNER_TEMP/zstd"
-          zstd_exe=$(find "$RUNNER_TEMP/zstd" -name zstd.exe | head -1)
-          mkdir -p "$GITHUB_WORKSPACE/.bin"
-          cp "$zstd_exe" "$GITHUB_WORKSPACE/.bin/zstd.exe"
-          echo "$GITHUB_WORKSPACE/.bin" >> "$GITHUB_PATH"
-          "$GITHUB_WORKSPACE/.bin/zstd.exe" --version
+          $zip = Join-Path $env:RUNNER_TEMP 'zstd.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'zstd'
+          Invoke-WebRequest -Uri 'https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-v1.5.6-win64.zip' -OutFile $zip
+          if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+          Expand-Archive -Path $zip -DestinationPath $dest
+          $exe = Get-ChildItem -Path $dest -Filter zstd.exe -Recurse | Select-Object -First 1
+          if (-not $exe) { throw 'zstd.exe not found in the zip' }
+          $bin = Join-Path $env:GITHUB_WORKSPACE '.bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Copy-Item $exe.FullName (Join-Path $bin 'zstd.exe')
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          & (Join-Path $bin 'zstd.exe') --version
 
       - name: Visual Studio
         run: |

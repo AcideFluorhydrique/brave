@@ -1,0 +1,91 @@
+name: Build Brave Origin macOS
+
+# 不使用 macos runner。官方 build/mac/cross_compile/README.md：
+#   pnpm run init --target_os=mac --target_arch=...
+#   pnpm run build Release --target_os=mac --gn enable_dsyms:false --gn enable_stripping:false
+# 產物是未簽名的 .app。DMG / PKG / codesign 需要一台 Mac，這裡不做。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "brave-core 的分支 / tag / commit"
+        required: true
+        default: "master"
+        type: string
+      target_arch:
+        description: "macOS 架構（官方範例是 x64；arm64 用同一組旗標）"
+        required: true
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - x64
+  workflow_call:
+    inputs:
+      source_ref:
+        type: string
+        default: "master"
+      target_arch:
+        type: string
+        default: "arm64"
+
+jobs:
+  stage1:
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 1
+      source_ref: ${{ inputs.source_ref }}
+      target_os: mac
+      target_arch: ${{ inputs.target_arch }}
+
+  stage2:
+    needs: stage1
+    if: needs.stage1.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 2
+      source_ref: ${{ inputs.source_ref }}
+      target_os: mac
+      target_arch: ${{ inputs.target_arch }}
+
+  stage3:
+    needs: stage2
+    if: needs.stage2.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 3
+      source_ref: ${{ inputs.source_ref }}
+      target_os: mac
+      target_arch: ${{ inputs.target_arch }}
+
+  stage4:
+    needs: stage3
+    if: needs.stage3.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 4
+      source_ref: ${{ inputs.source_ref }}
+      target_os: mac
+      target_arch: ${{ inputs.target_arch }}
+
+  stage5:
+    needs: stage4
+    if: needs.stage4.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 5
+      source_ref: ${{ inputs.source_ref }}
+      target_os: mac
+      target_arch: ${{ inputs.target_arch }}
+
+  stage6:
+    needs: stage5
+    if: needs.stage5.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 6
+      last_stage: true
+      source_ref: ${{ inputs.source_ref }}
+      target_os: mac
+      target_arch: ${{ inputs.target_arch }}

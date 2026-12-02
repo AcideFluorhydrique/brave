@@ -1,0 +1,332 @@
+name: Brave Origin stage (Linux host)
+
+# Linux 原生，或在 Linux 上交叉編譯 macOS。
+# 免費 runner 單 job 6 小時，所以呼叫端拆成多棒：
+# stage 1 抓 brave-core + pnpm run init（會拉 Chromium），然後開始編；
+# 沒編完就把 src/（不含 out/）和 out/ 分成兩份 artifact 傳給下一棒。
+# tar 保留時間戳，ninja 才不會整包重編。
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: number
+        required: true
+      last_stage:
+        type: boolean
+        default: false
+      source_ref:
+        type: string
+        required: true
+      target_os:
+        type: string
+        required: true
+      target_arch:
+        type: string
+        required: true
+    outputs:
+      done:
+        value: ${{ jobs.build.outputs.done }}
+
+jobs:
+  build:
+    name: ${{ inputs.target_os }}-${{ inputs.target_arch }} stage ${{ inputs.stage }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    env:
+      STAGE: ${{ inputs.stage }}
+      SOURCE_REF: ${{ inputs.source_ref }}
+      TARGET_OS: ${{ inputs.target_os }}
+      TARGET_ARCH: ${{ inputs.target_arch }}
+      # 6 小時上限，扣掉打包和上傳
+      NINJA_DEADLINE_MIN: 300
+      DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Record start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Check disk layout
+        id: disk
+        run: |
+          df -h / /mnt || true
+          if [ "$(stat -c %d /)" != "$(stat -c %d /mnt)" ]; then sep=true; else sep=false; fi
+          echo "separate_mnt=$sep" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        if: steps.disk.outputs.separate_mnt != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      - name: Maximize disk space
+        if: steps.disk.outputs.separate_mnt == 'true'
+        uses: easimon/maximize-build-space@v10
+        with:
+          root-reserve-mb: 20480
+          swap-size-mb: 4096
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+          remove-docker-images: "true"
+
+      - name: Move temp and caches to build volume
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.tmp" "$GITHUB_WORKSPACE/.cache" "$GITHUB_WORKSPACE/b"
+          sudo chmod 1777 "$GITHUB_WORKSPACE/.tmp"
+          sudo mount --bind "$GITHUB_WORKSPACE/.tmp" /tmp
+          {
+            echo "TMPDIR=$GITHUB_WORKSPACE/.tmp"
+            echo "XDG_CACHE_HOME=$GITHUB_WORKSPACE/.cache"
+            echo "VPYTHON_VIRTUALENV_ROOT=$GITHUB_WORKSPACE/.cache/vpython-root"
+            echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/.cache/uv"
+            echo "CIPD_CACHE_DIR=$GITHUB_WORKSPACE/.cache/cipd"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+          run_install: false
+
+      - name: Show disk
+        run: df -h
+
+      # ---------- stage 1：抓原始碼、init ----------
+
+      - name: Clone brave-core
+        if: inputs.stage == 1
+        working-directory: b
+        run: |
+          set -eux
+          if ! git clone --depth 1 --branch "$SOURCE_REF" https://github.com/brave/brave-core.git src/brave; then
+            git clone https://github.com/brave/brave-core.git src/brave
+            git -C src/brave fetch --depth 1 origin "$SOURCE_REF"
+            git -C src/brave checkout --detach FETCH_HEAD
+          fi
+          git -C src/brave log -1 --format='%H %s'
+          # .env 的值會被 JSON.parse，true 必須是 JSON boolean。
+          # 這個旗標同時決定要不要 import brave_origin/branding_defaults.gni。
+          printf 'is_brave_origin_branded=true\n' > src/brave/.env
+
+      - name: Init
+        if: inputs.stage == 1
+        working-directory: b/src/brave
+        run: |
+          set -eux
+          for i in 1 2 3; do
+            pnpm run init --target_os="$TARGET_OS" --target_arch="$TARGET_ARCH" && break
+            [ "$i" = 3 ] && exit 1
+            echo "init 失敗，120 秒後重試（第 $i 次）"
+            sleep 120
+          done
+
+      - name: Install build deps
+        if: inputs.stage == 1
+        working-directory: b
+        run: sudo src/build/install-build-deps.sh --no-prompt --no-chromeos-fonts --no-syms --no-arm --no-nacl
+
+      - name: Pack source
+        if: inputs.stage == 1
+        working-directory: b
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/pkg-src"
+          files=(src)
+          [ -e .gclient ] && files+=(.gclient)
+          [ -e .gclient_entries ] && files+=(.gclient_entries)
+          [ -d depot_tools ] && files+=(depot_tools)
+          tar --exclude=src/out -cf - "${files[@]}" \
+            | zstd -T0 -3 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-src/src.tar.zst."
+          ls -lh "$GITHUB_WORKSPACE/pkg-src"
+          df -h .
+
+      - name: Upload source
+        if: inputs.stage == 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-src-${{ inputs.target_os }}-${{ inputs.target_arch }}
+          path: pkg-src/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Clean source pack
+        if: inputs.stage == 1
+        run: rm -rf pkg-src
+
+      # ---------- stage 2+：還原 ----------
+
+      - name: Download source
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: brave-src-${{ inputs.target_os }}-${{ inputs.target_arch }}
+          path: pkg-src
+
+      - name: Previous stage number
+        id: prev
+        if: inputs.stage > 1
+        run: echo "n=$(( STAGE - 1 ))" >> "$GITHUB_OUTPUT"
+
+      - name: Download previous out
+        id: prev_out
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: brave-out-${{ inputs.target_os }}-${{ inputs.target_arch }}-${{ steps.prev.outputs.n }}
+          path: pkg-out
+
+      - name: Restore
+        if: inputs.stage > 1
+        run: |
+          set -eux
+          mkdir -p b
+          cd b
+          for f in "$GITHUB_WORKSPACE"/pkg-src/src.tar.zst.*; do cat "$f"; rm -f "$f"; done \
+            | zstd -d -T0 | tar -xf -
+          rm -rf "$GITHUB_WORKSPACE/pkg-src"
+          if [ -d "$GITHUB_WORKSPACE/pkg-out" ] && ls "$GITHUB_WORKSPACE"/pkg-out/out.tar.zst.* >/dev/null 2>&1; then
+            for f in "$GITHUB_WORKSPACE"/pkg-out/out.tar.zst.*; do cat "$f"; rm -f "$f"; done \
+              | zstd -d -T0 | tar -xf -
+          fi
+          rm -rf "$GITHUB_WORKSPACE/pkg-out"
+          df -h .
+
+      - name: Install build deps
+        if: inputs.stage > 1
+        working-directory: b
+        run: sudo src/build/install-build-deps.sh --no-prompt --no-chromeos-fonts --no-syms --no-arm --no-nacl
+
+      - name: Swap for the link
+        run: |
+          avail=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -1 | tr -dc 0-9)
+          if [ "$avail" -ge 30 ]; then
+            sudo fallocate -l 16G "$GITHUB_WORKSPACE/.swapfile"
+            sudo chmod 600 "$GITHUB_WORKSPACE/.swapfile"
+            sudo mkswap "$GITHUB_WORKSPACE/.swapfile"
+            sudo swapon "$GITHUB_WORKSPACE/.swapfile"
+          fi
+          free -h || true
+
+      # ---------- 編譯 ----------
+
+      - name: Build
+        id: build
+        working-directory: b/src/brave
+        run: |
+          set -eux
+          now=$(date +%s)
+          remaining=$(( JOB_START + NINJA_DEADLINE_MIN * 60 - now ))
+          echo "這棒可用時間: $(( remaining / 60 )) 分鐘"
+          if [ "$remaining" -lt 600 ]; then
+            echo "done=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gn_args=(
+            --gn is_brave_origin_branded:true
+            --gn symbol_level:0
+            --gn blink_symbol_level:0
+            --gn v8_symbol_level:0
+            --gn use_siso:false
+            --gn concurrent_links:1
+          )
+          # build/mac/cross_compile/README.md：Release 交叉編譯還沒有 dSYM / strip
+          if [ "$TARGET_OS" = "mac" ]; then
+            gn_args+=(--gn enable_dsyms:false --gn enable_stripping:false)
+          fi
+          set +e
+          timeout -s INT -k 180 "$remaining" \
+            pnpm run build Release \
+              --target_os="$TARGET_OS" \
+              --target_arch="$TARGET_ARCH" \
+              "${gn_args[@]}"
+          rc=$?
+          set -e
+          case $rc in
+            0)       echo "done=true" >> "$GITHUB_OUTPUT" ;;
+            124|130|137|143) echo "時間到，交給下一棒"; echo "done=false" >> "$GITHUB_OUTPUT" ;;
+            *)       echo "build 失敗 (exit $rc)"; exit $rc ;;
+          esac
+
+      - name: Pack out
+        if: steps.build.outputs.done != 'true'
+        working-directory: b
+        run: |
+          if [ ! -d src/out ] || [ -z "$(ls -A src/out 2>/dev/null)" ]; then
+            echo "還沒有 out/，下一棒只還原 src/"
+            exit 0
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/pkg-out"
+          tar -cf - src/out | zstd -T0 -1 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-out/out.tar.zst."
+          ls -lh "$GITHUB_WORKSPACE/pkg-out"
+
+      - name: Upload out
+        if: steps.build.outputs.done != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-out-${{ inputs.target_os }}-${{ inputs.target_arch }}-${{ inputs.stage }}
+          path: pkg-out/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: warn
+
+      - name: Fail if the last stage did not finish
+        if: steps.build.outputs.done != 'true' && inputs.last_stage
+        run: |
+          echo "最後一棒也沒編完。在對應的 build-*.yml 再加 stage。"
+          exit 1
+
+      - name: Disk usage on failure
+        if: failure()
+        run: |
+          df -h
+          sudo du -xh -d 2 / 2>/dev/null | sort -h | tail -25 || true
+
+      # ---------- 編完才打包 ----------
+
+      - name: Package
+        if: steps.build.outputs.done == 'true'
+        working-directory: b
+        run: |
+          set -eux
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          if [ "$TARGET_OS" = "linux" ]; then
+            if [ "$TARGET_ARCH" = "x64" ]; then out=src/out/Release; else out="src/out/Release_${TARGET_ARCH}"; fi
+          else
+            # host 是 linux、target 是 mac → mac_Release 或 mac_Release_<arch>
+            if [ "$TARGET_ARCH" = "x64" ]; then out=src/out/mac_Release; else out="src/out/mac_Release_${TARGET_ARCH}"; fi
+          fi
+          [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
+          if [ "$TARGET_OS" = "mac" ]; then
+            # 最淺的那個 .app 才是主程式，不是裡面的 Helper.app
+            app=$(find "$out" -name '*.app' -type d -printf '%d %p\n' | sort -n | head -1 | cut -d' ' -f2-)
+            [ -n "$app" ] || { echo "找不到 .app"; exit 1; }
+            (cd "$(dirname "$app")" && zip -r -y "$GITHUB_WORKSPACE/dist/Brave-Origin-mac-${TARGET_ARCH}.zip" "$(basename "$app")")
+          else
+            # 不跑 create_dist：它會重跑 gn gen，args 一變 ninja 會整包重編。
+            # 這個目錄可以直接 ./brave 啟動。
+            tar -C "$out" \
+              --exclude=obj --exclude=gen --exclude=thinlto-cache --exclude=pyproto \
+              -cf - . | zstd -T0 -3 > "$GITHUB_WORKSPACE/dist/Brave-Origin-linux-${TARGET_ARCH}.tar.zst"
+          fi
+          ls -lh "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload package
+        if: steps.build.outputs.done == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-origin-${{ inputs.target_os }}-${{ inputs.target_arch }}
+          path: dist/
+          if-no-files-found: error

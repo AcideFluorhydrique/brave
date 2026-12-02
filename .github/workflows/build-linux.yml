@@ -1,0 +1,86 @@
+name: Build Brave Origin Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "brave-core 的分支 / tag / commit"
+        required: true
+        default: "master"
+        type: string
+      target_arch:
+        description: "CPU 架構"
+        required: true
+        default: "x64"
+        type: choice
+        options:
+          - x64
+          - arm64
+  workflow_call:
+    inputs:
+      source_ref:
+        type: string
+        default: "master"
+      target_arch:
+        type: string
+        default: "x64"
+
+jobs:
+  stage1:
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 1
+      source_ref: ${{ inputs.source_ref }}
+      target_os: linux
+      target_arch: ${{ inputs.target_arch }}
+
+  stage2:
+    needs: stage1
+    if: needs.stage1.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 2
+      source_ref: ${{ inputs.source_ref }}
+      target_os: linux
+      target_arch: ${{ inputs.target_arch }}
+
+  stage3:
+    needs: stage2
+    if: needs.stage2.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 3
+      source_ref: ${{ inputs.source_ref }}
+      target_os: linux
+      target_arch: ${{ inputs.target_arch }}
+
+  stage4:
+    needs: stage3
+    if: needs.stage3.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 4
+      source_ref: ${{ inputs.source_ref }}
+      target_os: linux
+      target_arch: ${{ inputs.target_arch }}
+
+  stage5:
+    needs: stage4
+    if: needs.stage4.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 5
+      source_ref: ${{ inputs.source_ref }}
+      target_os: linux
+      target_arch: ${{ inputs.target_arch }}
+
+  stage6:
+    needs: stage5
+    if: needs.stage5.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 6
+      last_stage: true
+      source_ref: ${{ inputs.source_ref }}
+      target_os: linux
+      target_arch: ${{ inputs.target_arch }}

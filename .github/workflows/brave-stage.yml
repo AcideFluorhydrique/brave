@@ -124,7 +124,8 @@ jobs:
         run: |
           set -eux
           for i in 1 2 3; do
-            pnpm run init --target_os="$TARGET_OS" --target_arch="$TARGET_ARCH" && break
+            # --no-history：淺層 checkout。完整 Chromium 歷史在 ubuntu-latest 的 145GB 碟上會把磁碟寫滿。
+            pnpm run init --target_os="$TARGET_OS" --target_arch="$TARGET_ARCH" --no-history && break
             [ "$i" = 3 ] && exit 1
             echo "init 失敗，120 秒後重試（第 $i 次）"
             sleep 120

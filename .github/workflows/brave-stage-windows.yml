@@ -158,7 +158,8 @@ jobs:
         run: |
           set -eux
           for i in 1 2 3; do
-            pnpm run init --target_os=win --target_arch="$TARGET_ARCH" && break
+            # --no-history：淺層 checkout。完整歷史壓出來約 94GB，上傳就吃掉這一棒的時間。
+            pnpm run init --target_os=win --target_arch="$TARGET_ARCH" --no-history && break
             [ "$i" = 3 ] && exit 1
             echo "init 失敗，120 秒後重試（第 $i 次）"
             sleep 120
@@ -246,7 +247,11 @@ jobs:
           cat > "$GITHUB_WORKSPACE/.tmp/deadline.py" <<'PY'
           import os, subprocess, sys, time
           deadline = int(sys.argv[1])
-          p = subprocess.Popen(sys.argv[2:])
+          cmd = sys.argv[2:]
+          # CreateProcess 不會套用 PATHEXT。pnpm 在 Windows 上是 pnpm.cmd。
+          if os.name == "nt" and os.path.splitext(cmd[0])[1] == "":
+              cmd[0] += ".cmd"
+          p = subprocess.Popen(cmd)
           while True:
               rc = p.poll()
               if rc is not None:

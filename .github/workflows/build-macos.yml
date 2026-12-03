@@ -3,15 +3,16 @@ name: Build Brave Origin macOS
 # 不使用 macos runner。官方 build/mac/cross_compile/README.md：
 #   pnpm run init --target_os=mac --target_arch=...
 #   pnpm run build Release --target_os=mac --gn enable_dsyms:false --gn enable_stripping:false
+# Linux 上要 USE_BRAVE_HERMETIC_TOOLCHAIN=1 才會下載 hermetic Xcode（brave-stage.yml 已設）。
 # 產物是未簽名的 .app。DMG / PKG / codesign 需要一台 Mac，這裡不做。
 
 on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: "brave-core 的分支 / tag / commit"
-        required: true
-        default: "master"
+        description: "brave-core 的分支 / tag / commit（留空 = 最新正式版 tag；也可以填 master）"
+        required: false
+        default: ""
         type: string
       target_arch:
         description: "macOS 架構（官方範例是 x64；arm64 用同一組旗標）"
@@ -25,67 +26,96 @@ on:
     inputs:
       source_ref:
         type: string
-        default: "master"
+        default: ""
       target_arch:
         type: string
         default: "arm64"
 
 jobs:
+  # 照 chromium 的 resolve：先把要編的版本定下來，後面每一棒都用同一個。
+  # 留空 = brave-browser 最新一個「Release」頻道（非 prerelease）的 tag。
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.r.outputs.ref }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.source_ref }}
+        run: |
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            ref=$(gh api 'repos/brave/brave-browser/releases?per_page=50' \
+              --jq '[.[] | select(.draft == false and .prerelease == false and (.name | startswith("Release")))][0].tag_name')
+          fi
+          if [ -z "$ref" ] || [ "$ref" = "null" ]; then
+            echo "找不到 Brave 正式版 tag，請手動填 source_ref"; exit 1
+          fi
+          # 是 vX.Y.Z 就先確認 brave-core 真的有這個 tag，免得拉完 Chromium 才失敗
+          if [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            git ls-remote --exit-code --tags https://github.com/brave/brave-core.git "refs/tags/$ref" >/dev/null \
+              || { echo "brave-core 沒有 tag $ref"; exit 1; }
+          fi
+          echo "brave-core: $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
   stage1:
+    needs: resolve
     uses: ./.github/workflows/brave-stage.yml
     with:
       stage: 1
-      source_ref: ${{ inputs.source_ref }}
+      source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: mac
       target_arch: ${{ inputs.target_arch }}
 
   stage2:
-    needs: stage1
+    needs: [resolve, stage1]
     if: needs.stage1.outputs.done != 'true'
     uses: ./.github/workflows/brave-stage.yml
     with:
       stage: 2
-      source_ref: ${{ inputs.source_ref }}
+      source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: mac
       target_arch: ${{ inputs.target_arch }}
 
   stage3:
-    needs: stage2
+    needs: [resolve, stage2]
     if: needs.stage2.outputs.done != 'true'
     uses: ./.github/workflows/brave-stage.yml
     with:
       stage: 3
-      source_ref: ${{ inputs.source_ref }}
+      source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: mac
       target_arch: ${{ inputs.target_arch }}
 
   stage4:
-    needs: stage3
+    needs: [resolve, stage3]
     if: needs.stage3.outputs.done != 'true'
     uses: ./.github/workflows/brave-stage.yml
     with:
       stage: 4
-      source_ref: ${{ inputs.source_ref }}
+      source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: mac
       target_arch: ${{ inputs.target_arch }}
 
   stage5:
-    needs: stage4
+    needs: [resolve, stage4]
     if: needs.stage4.outputs.done != 'true'
     uses: ./.github/workflows/brave-stage.yml
     with:
       stage: 5
-      source_ref: ${{ inputs.source_ref }}
+      source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: mac
       target_arch: ${{ inputs.target_arch }}
 
   stage6:
-    needs: stage5
+    needs: [resolve, stage5]
     if: needs.stage5.outputs.done != 'true'
     uses: ./.github/workflows/brave-stage.yml
     with:
       stage: 6
       last_stage: true
-      source_ref: ${{ inputs.source_ref }}
+      source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: mac
       target_arch: ${{ inputs.target_arch }}

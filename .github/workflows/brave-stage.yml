@@ -44,6 +44,11 @@ jobs:
       NINJA_DEADLINE_MIN: 300
       DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
       PYTHONUNBUFFERED: "1"
+      # Linux 上沒有系統 Xcode。設成 1，init 的 gclient hook（build/mac/download_hermetic_xcode.py）
+      # 才會把 Brave 的 hermetic Xcode 下載到 src/build/mac_files/xcode_binaries，
+      # buildArgs.ts 看到它就會設 use_system_xcode=false。
+      # 沒設的話 gn gen 會死在 build_overrides/build.gni 的 use_system_xcode assert。
+      USE_BRAVE_HERMETIC_TOOLCHAIN: ${{ inputs.target_os == 'mac' && '1' || '0' }}
 
     steps:
       - name: Record start time
@@ -63,6 +68,8 @@ jobs:
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune -af > /dev/null || true
           df -h /
+          avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          [ "$avail" -ge 90 ] || echo "::warning::根目錄只剩 ${avail}GB，可能不夠"
 
       - name: Maximize disk space
         if: steps.disk.outputs.separate_mnt == 'true'
@@ -108,11 +115,23 @@ jobs:
         working-directory: b
         run: |
           set -eux
-          if ! git clone --depth 1 --branch "$SOURCE_REF" https://github.com/brave/brave-core.git src/brave; then
-            git clone https://github.com/brave/brave-core.git src/brave
-            git -C src/brave fetch --depth 1 origin "$SOURCE_REF"
-            git -C src/brave checkout --detach FETCH_HEAD
-          fi
+          # 分支 / tag 用淺層 clone；commit SHA 不能 --branch，改用 fetch。網路暫時性錯誤最多重試 4 次。
+          for i in 1 2 3 4; do
+            rm -rf src/brave
+            if git clone --depth 1 --branch "$SOURCE_REF" https://github.com/brave/brave-core.git src/brave; then
+              break
+            fi
+            rm -rf src/brave
+            git init -q src/brave
+            git -C src/brave remote add origin https://github.com/brave/brave-core.git
+            if git -C src/brave fetch --depth 1 origin "$SOURCE_REF"; then
+              git -C src/brave checkout --detach FETCH_HEAD
+              break
+            fi
+            [ "$i" = 4 ] && { echo "抓不到 brave-core $SOURCE_REF"; exit 1; }
+            echo "clone 失敗，$(( i * 60 )) 秒後重試 ($i/4)"
+            sleep $(( i * 60 ))
+          done
           git -C src/brave log -1 --format='%H %s'
           # .env 的值會被 JSON.parse，true 必須是 JSON boolean。
           # 這個旗標同時決定要不要 import brave_origin/branding_defaults.gni。
@@ -234,14 +253,21 @@ jobs:
             echo "done=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # 注意：brave 的 Release 就是 is_official_build=true（config.ts isOfficialBuild），
+          # 會開 ThinLTO。ThinLTO 不准手動設 concurrent_links（concurrent_links.gni assert），
+          # 所以這裡不傳 concurrent_links，讓 gn 依記憶體自己算。
           gn_args=(
             --gn is_brave_origin_branded:true
             --gn symbol_level:0
             --gn blink_symbol_level:0
             --gn v8_symbol_level:0
             --gn use_siso:false
-            --gn concurrent_links:1
           )
+          # buildArgs.ts 對 Linux Release 強制 symbol_level=1 + use_debug_fission=true。
+          # 我們把 symbol_level 壓回 0，就必須一併關掉 fission（compiler.gni assert）。
+          if [ "$TARGET_OS" = "linux" ]; then
+            gn_args+=(--gn use_debug_fission:false)
+          fi
           # build/mac/cross_compile/README.md：Release 交叉編譯還沒有 dSYM / strip
           if [ "$TARGET_OS" = "mac" ]; then
             gn_args+=(--gn enable_dsyms:false --gn enable_stripping:false)
@@ -294,6 +320,7 @@ jobs:
         run: |
           df -h
           sudo du -xh -d 2 / 2>/dev/null | sort -h | tail -25 || true
+          du -sh "$GITHUB_WORKSPACE"/* "$GITHUB_WORKSPACE"/.[a-z]* 2>/dev/null | sort -h || true
 
       # ---------- 編完才打包 ----------
 

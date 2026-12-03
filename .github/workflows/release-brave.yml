@@ -1,0 +1,154 @@
+name: Release Brave Origin
+
+# 照 AcideFluorhydrique/chromium 的 release-chromium.yml：
+# 每週檢查 brave-browser 最新的「Release」頻道 tag，這個 repo 還沒有對應的 GitHub Release
+# 就三個平台同時接力編譯，編完的平台發到同一個 Release。
+# 某個平台失敗時，其他平台照樣發；之後用 force 重跑會用 --clobber 補上。
+
+on:
+  schedule:
+    - cron: "41 3 * * 5"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "同版本的 Release 已存在也重編（會覆蓋同名檔案）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-brave-origin
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.v.outputs.build }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          version=$(gh api 'repos/brave/brave-browser/releases?per_page=50' \
+            --jq '[.[] | select(.draft == false and .prerelease == false and (.name | startswith("Release")))][0].tag_name')
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "版本格式不對: '$version'"; exit 1
+          fi
+          git ls-remote --exit-code --tags https://github.com/brave/brave-core.git "refs/tags/$version" >/dev/null \
+            || { echo "brave-core 沒有 tag $version"; exit 1; }
+          echo "最新正式版: $version"
+          newest=$(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' \
+            | sort -V | tail -1)
+          build=true
+          if [ "$FORCE" = "true" ]; then
+            echo "force：強制重編"
+          elif gh release view "$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false; echo "$version 已經有 Release"
+          elif [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$version" "$newest" | sort -V | tail -1)" != "$version" ]; then
+            build=false; echo "已經有更新的 $newest，不編舊版"
+          fi
+          echo "要編: $build"
+          {
+            echo "version=$version"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    uses: ./.github/workflows/build-linux.yml
+    with:
+      source_ref: ${{ needs.check.outputs.version }}
+      target_arch: x64
+
+  macos:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      source_ref: ${{ needs.check.outputs.version }}
+      target_arch: arm64
+
+  windows:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    uses: ./.github/workflows/build-windows.yml
+    with:
+      source_ref: ${{ needs.check.outputs.version }}
+      target_arch: x64
+
+  publish:
+    needs: [check, linux, macos, windows]
+    # 有一個平台成功就發
+    if: >-
+      always() && needs.check.outputs.build == 'true' &&
+      (needs.linux.result == 'success' || needs.macos.result == 'success' || needs.windows.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux
+        if: needs.linux.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: brave-origin-linux-x64
+          path: dist
+
+      - name: Download macOS
+        if: needs.macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: brave-origin-mac-arm64
+          path: dist
+
+      - name: Download Windows
+        if: needs.windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: brave-origin-win-x64
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          LINUX: ${{ needs.linux.result }}
+          MACOS: ${{ needs.macos.result }}
+          WINDOWS: ${{ needs.windows.result }}
+        run: |
+          set -eu
+          mkdir -p release
+          for f in dist/*; do
+            base=$(basename "$f")
+            cp "$f" "release/${base/Brave-Origin-/Brave-Origin-$VERSION-}"
+          done
+          ls -lh release
+          # GitHub Release 單一檔案上限 2GiB
+          for f in release/*; do
+            if [ "$(stat -c %s "$f")" -ge 2147483648 ]; then
+              echo "::error::$f 超過 2GiB，Release 放不下"; exit 1
+            fi
+          done
+          notes=$(printf '%s\n' \
+            "Brave Origin $VERSION, built from unmodified brave/brave-core with is_brave_origin_branded=true." \
+            "" \
+            "- Linux x64: $LINUX" \
+            "- macOS arm64 (unsigned .app, cross-compiled on Linux): $MACOS" \
+            "- Windows x64: $WINDOWS" \
+            "" \
+            "Not signed. No Brave API keys, so services that need them (sync, safe browsing keys, etc.) may not work." \
+            "" \
+            "---" \
+            "" \
+            "Brave Origin $VERSION，用未修改的 brave/brave-core 以 is_brave_origin_branded=true 編譯。" \
+            "沒有簽名，也沒有 Brave 的 API key，需要金鑰的服務可能不能用。")
+          if gh release view "$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$VERSION" release/* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$VERSION" release/* -R "$GITHUB_REPOSITORY" \
+              --title "Brave Origin $VERSION" --notes "$notes" --target "$GITHUB_REF_NAME"
+          fi

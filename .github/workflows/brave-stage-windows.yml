@@ -144,11 +144,23 @@ jobs:
         working-directory: b
         run: |
           set -eux
-          if ! git clone --depth 1 --branch "$SOURCE_REF" https://github.com/brave/brave-core.git src/brave; then
-            git clone https://github.com/brave/brave-core.git src/brave
-            git -C src/brave fetch --depth 1 origin "$SOURCE_REF"
-            git -C src/brave checkout --detach FETCH_HEAD
-          fi
+          # 分支 / tag 用淺層 clone；commit SHA 不能 --branch，改用 fetch。網路暫時性錯誤最多重試 4 次。
+          for i in 1 2 3 4; do
+            rm -rf src/brave
+            if git clone --depth 1 --branch "$SOURCE_REF" https://github.com/brave/brave-core.git src/brave; then
+              break
+            fi
+            rm -rf src/brave
+            git init -q src/brave
+            git -C src/brave remote add origin https://github.com/brave/brave-core.git
+            if git -C src/brave fetch --depth 1 origin "$SOURCE_REF"; then
+              git -C src/brave checkout --detach FETCH_HEAD
+              break
+            fi
+            [ "$i" = 4 ] && { echo "抓不到 brave-core $SOURCE_REF"; exit 1; }
+            echo "clone 失敗，$(( i * 60 )) 秒後重試 ($i/4)"
+            sleep $(( i * 60 ))
+          done
           git -C src/brave log -1 --format='%H %s'
           printf 'is_brave_origin_branded=true\n' > src/brave/.env
 
@@ -272,6 +284,7 @@ jobs:
                   sys.exit(124)
               time.sleep(15)
           PY
+          # Release = is_official_build = ThinLTO，ThinLTO 不准手動設 concurrent_links，所以不傳。
           set +e
           python "$GITHUB_WORKSPACE/.tmp/deadline.py" "$deadline" \
             pnpm run build Release \
@@ -281,8 +294,7 @@ jobs:
               --gn symbol_level:0 \
               --gn blink_symbol_level:0 \
               --gn v8_symbol_level:0 \
-              --gn use_siso:false \
-              --gn concurrent_links:1
+              --gn use_siso:false
           rc=$?
           set -e
           case $rc in
@@ -319,6 +331,19 @@ jobs:
         run: |
           echo "最後一棒也沒編完。在 build-windows.yml 再加 stage。"
           exit 1
+
+      - name: Disk usage on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem |
+            Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          Write-Host "GITHUB_WORKSPACE = $env:GITHUB_WORKSPACE"
+          Get-ChildItem -Force $env:GITHUB_WORKSPACE -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $size = (Get-ChildItem $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue |
+              Measure-Object Length -Sum).Sum
+            [pscustomobject]@{ Dir = $_.Name; GB = [math]::Round($size/1GB,1) }
+          } | Sort-Object GB | Format-Table
 
       - name: Package
         if: steps.build.outputs.done == 'true'

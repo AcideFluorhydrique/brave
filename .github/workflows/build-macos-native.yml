@@ -1,0 +1,150 @@
+name: Build Brave Origin macOS (native runner)
+
+# 用 GitHub 免費的 macos-26（arm64）原生編，系統 Xcode。
+# Linux 交叉編譯需要 Brave 不公開的 hermetic Xcode（403），所以 macOS 改走這裡。
+# 免費 mac runner 只有 3 核，排隊也可能很久，所以給 10 棒。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "brave-core 的分支 / tag / commit（留空 = 最新正式版 tag；也可以填 master）"
+        required: false
+        default: ""
+        type: string
+      target_arch:
+        description: "CPU 架構（runner 是 arm64；x64 是交叉編譯）"
+        required: true
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - x64
+  workflow_call:
+    inputs:
+      source_ref:
+        type: string
+        default: ""
+      target_arch:
+        type: string
+        default: "arm64"
+
+jobs:
+  # 照 chromium 的 resolve：先把要編的版本定下來，後面每一棒都用同一個。
+  # 留空 = brave-browser 最新一個「Release」頻道（非 prerelease）的 tag。
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.r.outputs.ref }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.source_ref }}
+        run: |
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            ref=$(gh api 'repos/brave/brave-browser/releases?per_page=50' \
+              --jq '[.[] | select(.draft == false and .prerelease == false and (.name | startswith("Release")))][0].tag_name')
+          fi
+          if [ -z "$ref" ] || [ "$ref" = "null" ]; then
+            echo "找不到 Brave 正式版 tag，請手動填 source_ref"; exit 1
+          fi
+          # 是 vX.Y.Z 就先確認 brave-core 真的有這個 tag，免得拉完 Chromium 才失敗
+          if [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            git ls-remote --exit-code --tags https://github.com/brave/brave-core.git "refs/tags/$ref" >/dev/null \
+              || { echo "brave-core 沒有 tag $ref"; exit 1; }
+          fi
+          echo "brave-core: $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+
+  stage1:
+    needs: resolve
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 1
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage2:
+    needs: [resolve, stage1]
+    if: needs.stage1.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 2
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage3:
+    needs: [resolve, stage2]
+    if: needs.stage2.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 3
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage4:
+    needs: [resolve, stage3]
+    if: needs.stage3.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 4
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage5:
+    needs: [resolve, stage4]
+    if: needs.stage4.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 5
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage6:
+    needs: [resolve, stage5]
+    if: needs.stage5.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 6
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage7:
+    needs: [resolve, stage6]
+    if: needs.stage6.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 7
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage8:
+    needs: [resolve, stage7]
+    if: needs.stage7.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 8
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage9:
+    needs: [resolve, stage8]
+    if: needs.stage8.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 9
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage10:
+    needs: [resolve, stage9]
+    if: needs.stage9.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 10
+      last_stage: true
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}

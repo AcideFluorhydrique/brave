@@ -337,6 +337,9 @@ jobs:
                   sys.exit(124)
               time.sleep(15)
           PY
+          # 不能關 siso：brave 的 chromium_src 覆蓋 C/C++ 檔是靠 siso 的 redirect_cc handler
+          # （brave/build/config/siso/brave_siso_config.star）。改用 ninja 會直接編 Chromium 原檔，
+          # 例如 print_rust_log_ffi.cc 會找不到 ShouldPrintRustLog。
           # 不傳 concurrent_links（ThinLTO 時會被 assert 擋）；非官方編譯預設開 DCHECK，關掉。
           set +e
           python "$GITHUB_WORKSPACE/.tmp/deadline.py" "$deadline" \
@@ -348,7 +351,6 @@ jobs:
               --gn symbol_level:0 \
               --gn blink_symbol_level:0 \
               --gn v8_symbol_level:0 \
-              --gn use_siso:false \
               --gn dcheck_always_on:false
           rc=$?
           set -e

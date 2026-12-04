@@ -266,12 +266,14 @@ jobs:
           fi
           # 不傳 concurrent_links，讓 gn 依記憶體自己算（ThinLTO 時手動設會被 assert 擋掉）。
           # 非官方編譯預設會開 DCHECK，執行起來慢，也可能在 DCHECK 失敗時直接當掉，所以關掉。
+          # 不能關 siso：brave 的 chromium_src 覆蓋 C/C++ 檔是靠 siso 的 redirect_cc handler
+          # （brave/build/config/siso/brave_siso_config.star）。改用 ninja 會直接編 Chromium 原檔，
+          # 例如 print_rust_log_ffi.cc 會找不到 ShouldPrintRustLog。
           gn_args=(
             --gn is_brave_origin_branded:true
             --gn symbol_level:0
             --gn blink_symbol_level:0
             --gn v8_symbol_level:0
-            --gn use_siso:false
             --gn dcheck_always_on:false
           )
           # buildArgs.ts 對 Linux Release 強制 use_debug_fission=true，Static 則強制 symbol_level=1。

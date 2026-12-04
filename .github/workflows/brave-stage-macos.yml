@@ -219,6 +219,9 @@ jobs:
             echo "done=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # 不能關 siso：brave 的 chromium_src 覆蓋 C/C++ 檔是靠 siso 的 redirect_cc handler
+          # （brave/build/config/siso/brave_siso_config.star）。改用 ninja 會直接編 Chromium 原檔，
+          # 例如 print_rust_log_ffi.cc 會找不到 ShouldPrintRustLog。
           # 不傳 concurrent_links（gn 依記憶體自己算）；非官方編譯預設開 DCHECK，關掉。
           set +e
           timeout -s INT -k 180 "$remaining" \
@@ -230,7 +233,6 @@ jobs:
               --gn symbol_level:0 \
               --gn blink_symbol_level:0 \
               --gn v8_symbol_level:0 \
-              --gn use_siso:false \
               --gn dcheck_always_on:false \
               --gn enable_dsyms:false
           rc=$?

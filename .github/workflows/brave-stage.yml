@@ -44,13 +44,24 @@ jobs:
       NINJA_DEADLINE_MIN: 300
       DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
       PYTHONUNBUFFERED: "1"
-      # Linux 上沒有系統 Xcode。設成 1，init 的 gclient hook（build/mac/download_hermetic_xcode.py）
-      # 才會把 Brave 的 hermetic Xcode 下載到 src/build/mac_files/xcode_binaries，
-      # buildArgs.ts 看到它就會設 use_system_xcode=false。
-      # 沒設的話 gn gen 會死在 build_overrides/build.gni 的 use_system_xcode assert。
-      USE_BRAVE_HERMETIC_TOOLCHAIN: ${{ inputs.target_os == 'mac' && '1' || '0' }}
+      # Static：非官方、非 component 的最佳化編譯。brave 的 Release 等於 is_official_build=true，
+      # 會要求 brave_services_key 等私人金鑰（components/constants/BUILD.gn assert），還會開 ThinLTO，
+      # 在免費 runner 上又慢又吃記憶體。輸出目錄是 out/Static、out/Static_<arch>、out/mac_Static_<arch>。
+      BUILD_CONFIG: Static
+      # 只有 Release 才會預設 channel=release；Static 預設是 development（Brave Origin Dev）。
+      # build 時加 --channel=release，品牌、使用者資料夾、brave_channel 都和穩定版一樣。
 
     steps:
+      # Linux 上沒有 Xcode。brave 的 hermetic Xcode（build/mac/download_hermetic_xcode.py，
+      # 要 USE_BRAVE_HERMETIC_TOOLCHAIN=1）下載點對外回 403，只有 Brave 自己的機器能抓；
+      # 沒有它 gn gen 會死在 build_overrides/build.gni 的 use_system_xcode assert。
+      # 在找到可用的 macOS SDK / Xcode 來源前，直接失敗，不要白花 2 小時 init。
+      - name: macOS cross-compile is blocked
+        if: inputs.target_os == 'mac'
+        run: |
+          echo "::error::Brave 的 hermetic Xcode 不公開（HTTP 403），Linux 上無法交叉編譯 macOS。"
+          exit 1
+
       - name: Record start time
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
@@ -253,28 +264,29 @@ jobs:
             echo "done=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # 注意：brave 的 Release 就是 is_official_build=true（config.ts isOfficialBuild），
-          # 會開 ThinLTO。ThinLTO 不准手動設 concurrent_links（concurrent_links.gni assert），
-          # 所以這裡不傳 concurrent_links，讓 gn 依記憶體自己算。
+          # 不傳 concurrent_links，讓 gn 依記憶體自己算（ThinLTO 時手動設會被 assert 擋掉）。
+          # 非官方編譯預設會開 DCHECK，執行起來慢，也可能在 DCHECK 失敗時直接當掉，所以關掉。
           gn_args=(
             --gn is_brave_origin_branded:true
             --gn symbol_level:0
             --gn blink_symbol_level:0
             --gn v8_symbol_level:0
             --gn use_siso:false
+            --gn dcheck_always_on:false
           )
-          # buildArgs.ts 對 Linux Release 強制 symbol_level=1 + use_debug_fission=true。
-          # 我們把 symbol_level 壓回 0，就必須一併關掉 fission（compiler.gni assert）。
+          # buildArgs.ts 對 Linux Release 強制 use_debug_fission=true，Static 則強制 symbol_level=1。
+          # 我們把 symbol_level 壓回 0，fission 一定要關（compiler.gni assert）。
           if [ "$TARGET_OS" = "linux" ]; then
             gn_args+=(--gn use_debug_fission:false)
           fi
-          # build/mac/cross_compile/README.md：Release 交叉編譯還沒有 dSYM / strip
+          # build/mac/cross_compile/README.md：交叉編譯還沒有 dSYM / strip
           if [ "$TARGET_OS" = "mac" ]; then
             gn_args+=(--gn enable_dsyms:false --gn enable_stripping:false)
           fi
           set +e
           timeout -s INT -k 180 "$remaining" \
-            pnpm run build Release \
+            pnpm run build "$BUILD_CONFIG" \
+              --channel=release \
               --target_os="$TARGET_OS" \
               --target_arch="$TARGET_ARCH" \
               "${gn_args[@]}"
@@ -331,10 +343,10 @@ jobs:
           set -eux
           mkdir -p "$GITHUB_WORKSPACE/dist"
           if [ "$TARGET_OS" = "linux" ]; then
-            if [ "$TARGET_ARCH" = "x64" ]; then out=src/out/Release; else out="src/out/Release_${TARGET_ARCH}"; fi
+            if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/$BUILD_CONFIG"; else out="src/out/${BUILD_CONFIG}_${TARGET_ARCH}"; fi
           else
-            # host 是 linux、target 是 mac → mac_Release 或 mac_Release_<arch>
-            if [ "$TARGET_ARCH" = "x64" ]; then out=src/out/mac_Release; else out="src/out/mac_Release_${TARGET_ARCH}"; fi
+            # host 是 linux、target 是 mac → mac_<config> 或 mac_<config>_<arch>
+            if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/mac_$BUILD_CONFIG"; else out="src/out/mac_${BUILD_CONFIG}_${TARGET_ARCH}"; fi
           fi
           [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
           if [ "$TARGET_OS" = "mac" ]; then

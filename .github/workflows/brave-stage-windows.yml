@@ -41,6 +41,9 @@ jobs:
       NINJA_DEADLINE_MIN: 300
       DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
       PYTHONUNBUFFERED: "1"
+      # 見 brave-stage.yml：Release 是官方編譯，要私人金鑰和 ThinLTO，所以用 Static。
+      BUILD_CONFIG: Static
+      # Static 預設 channel 是 development，build 時加 --channel=release 才是穩定版頻道。
 
     steps:
       - name: Record start time
@@ -241,6 +244,56 @@ jobs:
           rm -rf "$GITHUB_WORKSPACE/pkg-out"
           df -h .
 
+      # Chromium 的 build/vs_toolchain.py 和 build/toolchain/win/setup_toolchain.py 指定 SDK_VERSION，
+      # 例如 Chromium 158 要 10.0.28000.0，windows-latest 只裝了 10.0.26100。
+      # 版本號直接從原始碼讀，所以要在 init 之後才裝（stage 2+ 從還原的原始碼讀）。
+      # 下載網址和 SHA256 來自 winget-pkgs 的 Microsoft.WindowsSDK.<版本> manifest。
+      # /features + 會裝全部元件，包含 Chromium 需要的 Debugging Tools for Windows（dbghelp.dll）。
+      - name: Windows SDK
+        shell: pwsh
+        working-directory: b/src
+        run: |
+          $line = Select-String -Path build/vs_toolchain.py -Pattern "^SDK_VERSION = '([0-9.]+)'" | Select-Object -First 1
+          if (-not $line) { throw "build/vs_toolchain.py 裡找不到 SDK_VERSION" }
+          $ver = $line.Matches[0].Groups[1].Value          # 例如 10.0.28000.0
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $dbghelp = "$kits\Debuggers\x64\dbghelp.dll"
+          Write-Host "Chromium 要的 SDK: $ver"
+          if ((Test-Path "$kits\Include\$ver\um") -and (Test-Path $dbghelp)) {
+            Write-Host "已經有 SDK $ver 和 Debugging Tools"
+            exit 0
+          }
+          $build = $ver.Split('.')[2]                     # 28000
+          $id = "Microsoft.WindowsSDK.10.0.$build"
+          # 從 winget-pkgs 抓最新一版的 installer manifest，拿網址和 SHA256
+          $api = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/m/Microsoft/WindowsSDK/10/0/$build"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'brave-origin-ci' }
+          $dirs = Invoke-RestMethod -Headers $headers -Uri $api | Where-Object { $_.type -eq 'dir' }
+          $latest = $dirs | Sort-Object { [version]$_.name } | Select-Object -Last 1
+          if (-not $latest) { throw "winget-pkgs 沒有 $id" }
+          $yamlUrl = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/m/Microsoft/WindowsSDK/10/0/$build/$($latest.name)/$id.installer.yaml"
+          $yaml = (Invoke-WebRequest -UseBasicParsing -Uri $yamlUrl).Content
+          $url = [regex]::Match($yaml, 'InstallerUrl:\s*(\S+)').Groups[1].Value
+          $sha = [regex]::Match($yaml, 'InstallerSha256:\s*(\S+)').Groups[1].Value
+          if (-not $url -or -not $sha) { throw "manifest 裡沒有 InstallerUrl / InstallerSha256" }
+          Write-Host "$id $($latest.name): $url"
+          $exe = Join-Path $env:RUNNER_TEMP 'winsdksetup.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe
+          $got = (Get-FileHash -Algorithm SHA256 $exe).Hash
+          if ($got -ne $sha.ToUpper()) { throw "SHA256 不符: $got != $sha" }
+          $log = Join-Path $env:RUNNER_TEMP 'winsdk.log'
+          $p = Start-Process -FilePath $exe -ArgumentList '/features', '+', '/q', '/norestart', '/log', $log -Wait -PassThru
+          Write-Host "winsdksetup exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+            Get-Content $log -Tail 50 -ErrorAction SilentlyContinue
+            throw "Windows SDK 安裝失敗"
+          }
+          if (-not (Test-Path "$kits\Include\$ver\um")) { throw "裝完還是沒有 $kits\Include\$ver\um" }
+          if (-not (Test-Path $dbghelp)) { throw "裝完還是沒有 $dbghelp（Debugging Tools）" }
+          Get-ChildItem "$kits\Include" | Select-Object Name
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: Build
         id: build
         working-directory: b/src/brave
@@ -284,17 +337,19 @@ jobs:
                   sys.exit(124)
               time.sleep(15)
           PY
-          # Release = is_official_build = ThinLTO，ThinLTO 不准手動設 concurrent_links，所以不傳。
+          # 不傳 concurrent_links（ThinLTO 時會被 assert 擋）；非官方編譯預設開 DCHECK，關掉。
           set +e
           python "$GITHUB_WORKSPACE/.tmp/deadline.py" "$deadline" \
-            pnpm run build Release \
+            pnpm run build "$BUILD_CONFIG" \
+              --channel=release \
               --target_os=win \
               --target_arch="$TARGET_ARCH" \
               --gn is_brave_origin_branded:true \
               --gn symbol_level:0 \
               --gn blink_symbol_level:0 \
               --gn v8_symbol_level:0 \
-              --gn use_siso:false
+              --gn use_siso:false \
+              --gn dcheck_always_on:false
           rc=$?
           set -e
           case $rc in
@@ -350,7 +405,7 @@ jobs:
         working-directory: b
         run: |
           set -eux
-          if [ "$TARGET_ARCH" = "x64" ]; then out=src/out/Release; else out="src/out/Release_${TARGET_ARCH}"; fi
+          if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/$BUILD_CONFIG"; else out="src/out/${BUILD_CONFIG}_${TARGET_ARCH}"; fi
           [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
           mkdir -p "$GITHUB_WORKSPACE/dist"
           tar -C "$out" \

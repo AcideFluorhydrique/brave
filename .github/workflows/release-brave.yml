@@ -2,7 +2,7 @@ name: Release Brave Origin
 
 # 照 AcideFluorhydrique/chromium 的 release-chromium.yml：
 # 每週檢查 brave-browser 最新的「Release」頻道 tag，這個 repo 還沒有對應的 GitHub Release
-# 就三個平台同時接力編譯，編完的平台發到同一個 Release。
+# 就 Linux / Windows 同時接力編譯（macOS 暫停：Brave 的 hermetic Xcode 不公開），編完的平台發到同一個 Release。
 # 某個平台失敗時，其他平台照樣發；之後用 force 重跑會用 --clobber 補上。
 
 on:
@@ -67,14 +67,6 @@ jobs:
       source_ref: ${{ needs.check.outputs.version }}
       target_arch: x64
 
-  macos:
-    needs: check
-    if: needs.check.outputs.build == 'true'
-    uses: ./.github/workflows/build-macos.yml
-    with:
-      source_ref: ${{ needs.check.outputs.version }}
-      target_arch: arm64
-
   windows:
     needs: check
     if: needs.check.outputs.build == 'true'
@@ -84,11 +76,11 @@ jobs:
       target_arch: x64
 
   publish:
-    needs: [check, linux, macos, windows]
+    needs: [check, linux, windows]
     # 有一個平台成功就發
     if: >-
       always() && needs.check.outputs.build == 'true' &&
-      (needs.linux.result == 'success' || needs.macos.result == 'success' || needs.windows.result == 'success')
+      (needs.linux.result == 'success' || needs.windows.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Download Linux
@@ -96,13 +88,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: brave-origin-linux-x64
-          path: dist
-
-      - name: Download macOS
-        if: needs.macos.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: brave-origin-mac-arm64
           path: dist
 
       - name: Download Windows
@@ -117,7 +102,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
           LINUX: ${{ needs.linux.result }}
-          MACOS: ${{ needs.macos.result }}
           WINDOWS: ${{ needs.windows.result }}
         run: |
           set -eu
@@ -134,17 +118,16 @@ jobs:
             fi
           done
           notes=$(printf '%s\n' \
-            "Brave Origin $VERSION, built from unmodified brave/brave-core with is_brave_origin_branded=true." \
+            "Brave Origin $VERSION, built from unmodified brave/brave-core (Static config, not an official build) with is_brave_origin_branded=true." \
             "" \
             "- Linux x64: $LINUX" \
-            "- macOS arm64 (unsigned .app, cross-compiled on Linux): $MACOS" \
             "- Windows x64: $WINDOWS" \
             "" \
             "Not signed. No Brave API keys, so services that need them (sync, safe browsing keys, etc.) may not work." \
             "" \
             "---" \
             "" \
-            "Brave Origin $VERSION，用未修改的 brave/brave-core 以 is_brave_origin_branded=true 編譯。" \
+            "Brave Origin $VERSION，用未修改的 brave/brave-core 以 is_brave_origin_branded=true 編譯（Static，非官方編譯）。" \
             "沒有簽名，也沒有 Brave 的 API key，需要金鑰的服務可能不能用。")
           if gh release view "$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$VERSION" release/* --clobber -R "$GITHUB_REPOSITORY"

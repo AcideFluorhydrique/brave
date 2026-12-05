@@ -228,18 +228,40 @@ jobs:
           name: brave-out-win-${{ inputs.target_arch }}-${{ steps.prev.outputs.n }}
           path: pkg-out
 
+      # Git bash 的 tar 預設不建真正的 symlink，而是複製目標檔；目標排在 symlink 後面時就會失敗
+      # （Cannot create symlink ... No such file or directory），tar 回傳 2。
+      # MSYS=winsymlinks:native 改建 Windows 原生 symlink（runneradmin 有權限，可以先指向還不存在的檔案）。
+      # 剩下建不出來的 symlink（約 30 個，都是測試、文件、mac/iOS 用的）不影響編譯，
+      # 所以只有「全部錯誤都是 symlink」時放行，其他錯誤照樣失敗。
       - name: Restore
         if: inputs.stage > 1
+        env:
+          MSYS: winsymlinks:native
         run: |
           set -eux
           mkdir -p b
           cd b
-          for f in "$GITHUB_WORKSPACE"/pkg-src/src.tar.zst.*; do cat "$f"; rm -f "$f"; done \
-            | zstd -d -T0 | tar -xf -
+          extract() {
+            local prefix=$1 err="$GITHUB_WORKSPACE/.tmp/tar-$2.err"
+            set +e
+            for f in "$prefix".*; do cat "$f" && rm -f "$f" || exit 1; done \
+              | zstd -d -T0 | tar -xf - 2> "$err"
+            local rc=("${PIPESTATUS[@]}")
+            set -e
+            cat "$err"
+            echo "cat=${rc[0]} zstd=${rc[1]} tar=${rc[2]}"
+            [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ] || { echo "讀取或解壓縮失敗"; exit 1; }
+            if [ "${rc[2]}" != 0 ]; then
+              if grep -v -e 'Cannot create symlink' -e 'Exiting with failure status due to previous errors' "$err" | grep -q .; then
+                echo "tar 有 symlink 以外的錯誤"; exit 1
+              fi
+              echo "::warning::$(grep -c 'Cannot create symlink' "$err") 個 symlink 沒建出來（不影響編譯）"
+            fi
+          }
+          extract "$GITHUB_WORKSPACE/pkg-src/src.tar.zst" src
           rm -rf "$GITHUB_WORKSPACE/pkg-src"
           if [ -d "$GITHUB_WORKSPACE/pkg-out" ] && ls "$GITHUB_WORKSPACE"/pkg-out/out.tar.zst.* >/dev/null 2>&1; then
-            for f in "$GITHUB_WORKSPACE"/pkg-out/out.tar.zst.*; do cat "$f"; rm -f "$f"; done \
-              | zstd -d -T0 | tar -xf -
+            extract "$GITHUB_WORKSPACE/pkg-out/out.tar.zst" out
           fi
           rm -rf "$GITHUB_WORKSPACE/pkg-out"
           df -h .

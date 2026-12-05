@@ -41,7 +41,9 @@ jobs:
       TARGET_OS: ${{ inputs.target_os }}
       TARGET_ARCH: ${{ inputs.target_arch }}
       # 6 小時上限，扣掉打包和上傳
+      # 第 300 分鐘送中斷，最多再等 GRACE_SEC 讓 siso 存狀態（20 分鐘），打包 out/ 約 1 分鐘，仍在 6 小時內。
       NINJA_DEADLINE_MIN: 300
+      GRACE_SEC: 1200
       DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
       PYTHONUNBUFFERED: "1"
       # Static：非官方、非 component 的最佳化編譯。brave 的 Release 等於 is_official_build=true，
@@ -285,8 +287,98 @@ jobs:
           if [ "$TARGET_OS" = "mac" ]; then
             gn_args+=(--gn enable_dsyms:false --gn enable_stripping:false)
           fi
+          # siso 只在正常結束時才把狀態（.siso_fs_state 等）寫進 out/。被 SIGKILL 的話狀態沒存，
+          # 下一棒拿到的 out/ 雖然有 .o，siso 不認得，會從頭重編（之前每棒都卡在 ~3 萬步就是這樣）。
+          # 所以時間到先溫和中斷，最多等 GRACE 秒讓 siso 收尾，再打包 out/。
+          cat > "$GITHUB_WORKSPACE/.tmp/deadline.py" <<'PY'
+          import os, signal, subprocess, sys, time
+
+          # 用法：deadline.py <deadline_epoch> <grace_seconds> <cmd...>
+          # 時間到先溫和中斷（POSIX 對整個行程群組送 SIGINT；Windows 對新的 process group 送 Ctrl+Break），
+          # 讓 siso 自己收尾、把 .siso_fs_state 等狀態檔寫進 out/，下一棒才接得上。
+          # grace 秒內還沒結束才強制殺掉。結束碼：正常完成 = build 的結束碼，乾淨停下 = 124，被強制殺掉 = 137。
+          deadline = int(sys.argv[1])
+          grace = int(sys.argv[2])
+          cmd = sys.argv[3:]
+          nt = os.name == "nt"
+          if nt and os.path.splitext(cmd[0])[1] == "":
+              cmd[0] += ".cmd"  # CreateProcess 不套用 PATHEXT；pnpm 在 Windows 上是 pnpm.cmd
+
+
+          def log(msg):
+              print(f"[deadline] {msg}", flush=True)
+
+
+          if nt:
+              p = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+          else:
+              p = subprocess.Popen(cmd, start_new_session=True)
+
+
+          def siso_running_nt():
+              out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq siso.exe", "/NH"],
+                                   capture_output=True, text=True).stdout
+              return "siso.exe" in out.lower()
+
+
+          def alive():
+              running = p.poll() is None  # 同時回收 zombie
+              if nt:
+                  return running or siso_running_nt()
+              try:
+                  os.killpg(p.pid, 0)
+                  return True
+              except ProcessLookupError:
+                  return running
+              except PermissionError:
+                  return True
+
+
+          while p.poll() is None and time.time() < deadline:
+              time.sleep(15)
+          if p.poll() is not None:
+              sys.exit(p.returncode)
+
+          log(f"時間到，送中斷給 build，最多等 {grace // 60} 分鐘讓 siso 存好狀態")
+          try:
+              if nt:
+                  p.send_signal(signal.CTRL_BREAK_EVENT)
+              else:
+                  os.killpg(p.pid, signal.SIGINT)
+          except OSError as e:
+              log(f"送中斷失敗: {e}")
+
+          start = time.time()
+          while time.time() < start + grace:
+              if nt and p.poll() is not None and not siso_running_nt():
+                  break
+              if not nt and not alive():
+                  break
+              time.sleep(10)
+          waited = int(time.time() - start)
+
+          if alive():
+              log(f"等了 {waited} 秒還沒停，強制結束（siso 狀態可能沒存，下一棒會重編）")
+              if nt:
+                  subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+                  subprocess.run(["taskkill", "/F", "/IM", "siso.exe"], capture_output=True)
+              else:
+                  try:
+                      os.killpg(p.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+              try:
+                  p.wait(60)
+              except subprocess.TimeoutExpired:
+                  pass
+              sys.exit(137)
+
+          log(f"build 在 {waited} 秒內乾淨停下")
+          sys.exit(124)
+          PY
+          echo "siso 狀態檔："; ls -la ../out/*/.siso_* 2>/dev/null || echo "（沒有）"
           set +e
-          timeout -s INT -k 180 "$remaining" \
+          python3 "$GITHUB_WORKSPACE/.tmp/deadline.py" "$(( JOB_START + NINJA_DEADLINE_MIN * 60 ))" "$GRACE_SEC" \
             pnpm run build "$BUILD_CONFIG" \
               --channel=release \
               --target_os="$TARGET_OS" \
@@ -294,10 +386,12 @@ jobs:
               "${gn_args[@]}"
           rc=$?
           set -e
+          echo "siso 狀態檔："; ls -la ../out/*/.siso_* 2>/dev/null || echo "（沒有）"
           case $rc in
-            0)       echo "done=true" >> "$GITHUB_OUTPUT" ;;
-            124|130|137|143) echo "時間到，交給下一棒"; echo "done=false" >> "$GITHUB_OUTPUT" ;;
-            *)       echo "build 失敗 (exit $rc)"; exit $rc ;;
+            0)   echo "done=true" >> "$GITHUB_OUTPUT" ;;
+            124) echo "時間到，siso 已存好狀態，交給下一棒"; echo "done=false" >> "$GITHUB_OUTPUT" ;;
+            137) echo "::warning::siso 被強制結束，狀態可能沒存，下一棒可能重編"; echo "done=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "build 失敗 (exit $rc)"; exit $rc ;;
           esac
 
       - name: Pack out

@@ -191,7 +191,10 @@ jobs:
           [ -e .gclient_entries ] && files+=(.gclient_entries)
           [ -d depot_tools ] && files+=(depot_tools)
           mkdir -p "$GITHUB_WORKSPACE/pkg-src"
-          tar --exclude=src/out -cf - "${files[@]}" \
+          # --format=posix（pax）保存奈秒級 mtime。GNU tar 預設格式只存到秒，還原後每個檔案的
+          # mtime 都和 .siso_fs_state 記錄的對不上，siso 會把 10 萬步全部重編。atime/ctime 不需要，刪掉省空間。
+          tar --format=posix --pax-option=delete=atime,delete=ctime \
+            --exclude=src/out -cf - "${files[@]}" \
             | zstd -T0 -3 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-src/src.tar.zst."
           ls -lh "$GITHUB_WORKSPACE/pkg-src"
 
@@ -339,20 +342,30 @@ jobs:
           cat > "$GITHUB_WORKSPACE/.tmp/deadline.py" <<'PY'
           import os, signal, subprocess, sys, time
 
-          # 用法：deadline.py <deadline_epoch> <grace_seconds> <cmd...>
-          # 時間到先溫和中斷（POSIX 對整個行程群組送 SIGINT；Windows 對新的 process group 送 Ctrl+Break），
-          # 讓 siso 自己收尾、把 .siso_fs_state 等狀態檔寫進 out/，下一棒才接得上。
-          # grace 秒內還沒結束才強制殺掉。結束碼：正常完成 = build 的結束碼，乾淨停下 = 124，被強制殺掉 = 137。
+          # Usage: deadline.py <deadline_epoch> <grace_seconds> <cmd...>
+          # At the deadline, interrupt the build gently (SIGINT to its process group on POSIX,
+          # Ctrl+Break to its new process group on Windows) so siso can exit cleanly and write
+          # its state (.siso_fs_state etc.) into out/; otherwise the next stage rebuilds everything.
+          # Force-kill only if it is still running after <grace_seconds>.
+          # Exit code: the build's own code if it finished, 124 if it stopped cleanly, 137 if killed.
           deadline = int(sys.argv[1])
           grace = int(sys.argv[2])
           cmd = sys.argv[3:]
           nt = os.name == "nt"
           if nt and os.path.splitext(cmd[0])[1] == "":
-              cmd[0] += ".cmd"  # CreateProcess 不套用 PATHEXT；pnpm 在 Windows 上是 pnpm.cmd
+              cmd[0] += ".cmd"  # CreateProcess ignores PATHEXT; pnpm is pnpm.cmd on Windows
+
+          try:
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          except Exception:
+              pass
 
 
           def log(msg):
-              print(f"[deadline] {msg}", flush=True)
+              try:
+                  print(f"[deadline] {msg}", flush=True)
+              except Exception:
+                  pass  # never let logging stop the watchdog
 
 
           if nt:
@@ -368,7 +381,7 @@ jobs:
 
 
           def alive():
-              running = p.poll() is None  # 同時回收 zombie
+              running = p.poll() is None  # also reaps the zombie
               if nt:
                   return running or siso_running_nt()
               try:
@@ -385,14 +398,14 @@ jobs:
           if p.poll() is not None:
               sys.exit(p.returncode)
 
-          log(f"時間到，送中斷給 build，最多等 {grace // 60} 分鐘讓 siso 存好狀態")
+          log(f"deadline reached, interrupting the build; waiting up to {grace // 60} min for siso to save its state")
           try:
               if nt:
                   p.send_signal(signal.CTRL_BREAK_EVENT)
               else:
                   os.killpg(p.pid, signal.SIGINT)
           except OSError as e:
-              log(f"送中斷失敗: {e}")
+              log(f"failed to send the interrupt: {e}")
 
           start = time.time()
           while time.time() < start + grace:
@@ -404,7 +417,7 @@ jobs:
           waited = int(time.time() - start)
 
           if alive():
-              log(f"等了 {waited} 秒還沒停，強制結束（siso 狀態可能沒存，下一棒會重編）")
+              log(f"still running after {waited}s, killing it (siso state may be lost; the next stage may rebuild)")
               if nt:
                   subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
                   subprocess.run(["taskkill", "/F", "/IM", "siso.exe"], capture_output=True)
@@ -419,7 +432,7 @@ jobs:
                   pass
               sys.exit(137)
 
-          log(f"build 在 {waited} 秒內乾淨停下")
+          log(f"build stopped cleanly within {waited}s")
           sys.exit(124)
           PY
           echo "siso 狀態檔："; ls -la ../out/*/.siso_* 2>/dev/null || echo "（沒有）"
@@ -453,7 +466,9 @@ jobs:
             exit 0
           fi
           mkdir -p "$GITHUB_WORKSPACE/pkg-out"
-          tar -cf - src/out | zstd -T0 -1 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-out/out.tar.zst."
+          # --format=posix（pax）保存奈秒級 mtime。GNU tar 預設格式只存到秒，還原後每個檔案的
+          # mtime 都和 .siso_fs_state 記錄的對不上，siso 會把 10 萬步全部重編。atime/ctime 不需要，刪掉省空間。
+          tar --format=posix --pax-option=delete=atime,delete=ctime -cf - src/out | zstd -T0 -1 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-out/out.tar.zst."
           ls -lh "$GITHUB_WORKSPACE/pkg-out"
 
       - name: Upload out

@@ -321,6 +321,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      # The devtools-frontend build hardlinks Brave files into src/ (not out/) at
+      # build time: brave/chromium_src/.../X.ts -> .../X.patch.ts and
+      # brave/third_party/devtools-frontend/... -> third_party/devtools-frontend/...
+      # The source pack is made before stage 1 builds, so later stages lack them
+      # while siso thinks the producing actions are up to date (TS7016 in
+      # *_node_typecheck). Recreate them before every build.
+      - name: Recreate devtools hardlinks
+        working-directory: b/src
+        run: |
+          python - <<'PY'
+          import os, re
+          def link(src, dst):
+              if os.path.exists(dst):
+                  if os.path.samefile(src, dst):
+                      return
+                  os.unlink(dst)
+              os.link(src, dst)
+              print("link", dst)
+          base = os.path.join("brave", "chromium_src")
+          for root, _, files in os.walk(os.path.join(base, "third_party", "devtools-frontend")):
+              for n in files:
+                  if not n.endswith(".ts") or n.endswith(".d.ts"):
+                      continue
+                  o = os.path.join(root, n)
+                  orig = os.path.relpath(o, base)
+                  if os.path.exists(orig):
+                      link(o, re.sub(r"\.ts$", ".patch.ts", orig))
+          base = "brave"
+          for root, _, files in os.walk(os.path.join(base, "third_party", "devtools-frontend")):
+              for n in files:
+                  if not n.endswith(".ts"):
+                      continue
+                  o = os.path.join(root, n)
+                  dst = os.path.relpath(o, base)
+                  if os.path.isdir(os.path.dirname(dst)):
+                      link(o, dst)
+          PY
+
       - name: Build
         id: build
         working-directory: b/src/brave

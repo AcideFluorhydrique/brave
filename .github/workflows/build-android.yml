@@ -1,5 +1,10 @@
-name: Build Brave Origin Android
+name: Build Brave Android
 
+# 不是 Brave Origin。Origin 的獨立品牌只存在桌面版；Android / iOS 開
+# is_brave_origin_branded 會被 buildflags.gni 的 assert 擋下。
+# 手機上的 Origin 是裝進一般 Brave 之後的升級模式，沒有單獨的 Origin APK。
+# 這裡編的是穩定版原始碼的一般 Brave（Static，套件名 com.brave.browser_default）。
+#
 # 官方 Android 手冊：在 Linux 上編，不要用 macOS runner。
 # https://github.com/brave/brave-browser/wiki/Android-Development-Environment
 #   ./src/build/install-build-deps.sh --android

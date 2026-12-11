@@ -147,9 +147,16 @@ jobs:
             sleep $(( i * 60 ))
           done
           git -C src/brave log -1 --format='%H %s'
-          # .env 的值會被 JSON.parse，true 必須是 JSON boolean。
+          # .env 的值會被 JSON.parse，true/false 必須是 JSON boolean。
           # 這個旗標同時決定要不要 import brave_origin/branding_defaults.gni。
-          printf 'is_brave_origin_branded=true\n' > src/brave/.env
+          # components/brave_origin/buildflags/buildflags.gni：
+          #   assert(!(is_brave_origin_branded && is_android))
+          # Android 沒有獨立的 Origin APK，Origin 在手機上只是一般 Brave 裡的升級模式。
+          if [ "$TARGET_OS" = "android" ]; then
+            printf 'is_brave_origin_branded=false\n' > src/brave/.env
+          else
+            printf 'is_brave_origin_branded=true\n' > src/brave/.env
+          fi
 
       - name: Init
         if: inputs.stage == 1
@@ -326,12 +333,15 @@ jobs:
           # （brave/build/config/siso/brave_siso_config.star）。改用 ninja 會直接編 Chromium 原檔，
           # 例如 print_rust_log_ffi.cc 會找不到 ShouldPrintRustLog。
           gn_args=(
-            --gn is_brave_origin_branded:true
             --gn symbol_level:0
             --gn blink_symbol_level:0
             --gn v8_symbol_level:0
             --gn dcheck_always_on:false
           )
+          # Android 再開這個旗標，gn gen 會被 buildflags.gni 的 assert 擋下。
+          if [ "$TARGET_OS" != "android" ]; then
+            gn_args+=(--gn is_brave_origin_branded:true)
+          fi
           # buildArgs.ts 對 Linux Release 強制 use_debug_fission=true，Static 則強制 symbol_level=1。
           # 我們把 symbol_level 壓回 0，fission 一定要關（compiler.gni assert）。
           if [ "$TARGET_OS" = "linux" ]; then
@@ -558,6 +568,6 @@ jobs:
         if: steps.build.outputs.done == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: brave-origin-${{ inputs.target_os }}-${{ inputs.target_arch }}
+          name: ${{ inputs.target_os == 'android' && format('brave-android-{0}', inputs.target_arch) || format('brave-origin-{0}-{1}', inputs.target_os, inputs.target_arch) }}
           path: dist/
           if-no-files-found: error

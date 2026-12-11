@@ -1,6 +1,7 @@
 name: Brave Origin stage (Linux host)
 
-# Linux 原生，或在 Linux 上交叉編譯 macOS。
+# Linux 原生、Android（官方手冊：Linux 上 pnpm run init/build --target_os=android），
+# 或在 Linux 上交叉編譯 macOS。
 # 免費 runner 單 job 6 小時，所以呼叫端拆成多棒：
 # stage 1 抓 brave-core + pnpm run init（會拉 Chromium），然後開始編；
 # 沒編完就把 src/（不含 out/）和 out/ 分成兩份 artifact 傳給下一棒。
@@ -166,7 +167,14 @@ jobs:
       - name: Install build deps
         if: inputs.stage == 1
         working-directory: b
-        run: sudo src/build/install-build-deps.sh --no-prompt --no-chromeos-fonts --no-syms --no-arm --no-nacl
+        run: |
+          # Android 手冊：init 之後再跑 install-build-deps.sh --android。
+          # SDK/NDK 是 init 拉進 src/ 的，這裡只裝系統套件。--no-arm：不編 32 位元次 ABI。
+          extra=()
+          if [ "$TARGET_OS" = "android" ]; then
+            extra+=(--android)
+          fi
+          sudo src/build/install-build-deps.sh --no-prompt --no-chromeos-fonts --no-syms --no-arm --no-nacl "${extra[@]}"
 
       - name: Pack source
         if: inputs.stage == 1
@@ -242,7 +250,12 @@ jobs:
       - name: Install build deps
         if: inputs.stage > 1
         working-directory: b
-        run: sudo src/build/install-build-deps.sh --no-prompt --no-chromeos-fonts --no-syms --no-arm --no-nacl
+        run: |
+          extra=()
+          if [ "$TARGET_OS" = "android" ]; then
+            extra+=(--android)
+          fi
+          sudo src/build/install-build-deps.sh --no-prompt --no-chromeos-fonts --no-syms --no-arm --no-nacl "${extra[@]}"
 
       - name: Swap for the link
         run: |
@@ -327,6 +340,21 @@ jobs:
           # build/mac/cross_compile/README.md：交叉編譯還沒有 dSYM / strip
           if [ "$TARGET_OS" = "mac" ]; then
             gn_args+=(--gn enable_dsyms:false --gn enable_stripping:false)
+          fi
+          # Android 手冊：要 apk 就加 --target_android_output_format=apk。
+          # Static 預設已是 apk（Release 才是 aab），寫明以免以後改設定變成 aab。
+          # 單一架構：arm64/x64 的 CI 會把 enable_android_secondary_abi 打開，32+64 一起編，
+          # 時間和 out/ 大約翻倍。免費 runner 先只出這個架構的 APK。
+          # android_static_analysis=on 會同步跑 lint，手冊寫 debug 會 Java OOM，關掉。
+          # symbol_level=0 時 fission 一樣要關。
+          build_flags=()
+          if [ "$TARGET_OS" = "android" ]; then
+            build_flags+=(--target_android_output_format=apk)
+            gn_args+=(
+              --gn use_debug_fission:false
+              --gn enable_android_secondary_abi:false
+              --gn android_static_analysis:off
+            )
           fi
           # siso 只在正常結束時才把狀態（.siso_fs_state 等）寫進 out/。被 SIGKILL 的話狀態沒存，
           # 下一棒拿到的 out/ 雖然有 .o，siso 不認得，會從頭重編（之前每棒都卡在 ~3 萬步就是這樣）。
@@ -434,6 +462,7 @@ jobs:
               --channel=release \
               --target_os="$TARGET_OS" \
               --target_arch="$TARGET_ARCH" \
+              "${build_flags[@]}" \
               "${gn_args[@]}"
           rc=$?
           set -e
@@ -491,11 +520,16 @@ jobs:
         run: |
           set -eux
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          if [ "$TARGET_OS" = "linux" ]; then
-            if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/$BUILD_CONFIG"; else out="src/out/${BUILD_CONFIG}_${TARGET_ARCH}"; fi
-          else
-            # host 是 linux、target 是 mac → mac_<config> 或 mac_<config>_<arch>
-            if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/mac_$BUILD_CONFIG"; else out="src/out/mac_${BUILD_CONFIG}_${TARGET_ARCH}"; fi
+          # config.ts outputDir：target 跟 host 不同時前面加 os_。x64 不加架構後綴。
+          # linux x64 → out/Static；android arm64 → out/android_Static_arm64；mac arm64 → out/mac_Static_arm64。
+          case "$TARGET_OS" in
+            linux) out="src/out/$BUILD_CONFIG" ;;
+            android) out="src/out/android_$BUILD_CONFIG" ;;
+            mac) out="src/out/mac_$BUILD_CONFIG" ;;
+            *) echo "不認識的 target_os: $TARGET_OS"; exit 1 ;;
+          esac
+          if [ "$TARGET_ARCH" != "x64" ]; then
+            out="${out}_${TARGET_ARCH}"
           fi
           [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
           if [ "$TARGET_OS" = "mac" ]; then
@@ -503,6 +537,14 @@ jobs:
             app=$(find "$out" -name '*.app' -type d -printf '%d %p\n' | sort -n | head -1 | cut -d' ' -f2-)
             [ -n "$app" ] || { echo "找不到 .app"; exit 1; }
             (cd "$(dirname "$app")" && zip -r -y "$GITHUB_WORKSPACE/dist/Brave-Origin-mac-${TARGET_ARCH}.zip" "$(basename "$app")")
+          elif [ "$TARGET_OS" = "android" ]; then
+            # 不跑 create_dist / sign_app：沒有 Brave 的 release keystore。
+            # 預設 target 是 brave，會把 chrome_public_apk（Chromium debug 簽名，可側載）
+            # 複製成 apks/BraveMono<arch>.apk（build/config.gni 的 brave_android_output）。
+            shopt -s nullglob
+            apks=("$out"/apks/Brave*.apk)
+            [ "${#apks[@]}" -gt 0 ] || { echo "找不到 Brave*.apk"; ls -lh "$out/apks" || true; exit 1; }
+            cp -v "${apks[@]}" "$GITHUB_WORKSPACE/dist/"
           else
             # 不跑 create_dist：它會重跑 gn gen，args 一變 ninja 會整包重編。
             # 這個目錄可以直接 ./brave 啟動。

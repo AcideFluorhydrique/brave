@@ -1,0 +1,125 @@
+name: Build Brave Origin Android
+
+# 官方 Android 手冊：在 Linux 上編，不要用 macOS runner。
+# https://github.com/brave/brave-browser/wiki/Android-Development-Environment
+#   ./src/build/install-build-deps.sh --android
+#   pnpm run init --target_os=android --target_arch=arm64
+#   pnpm run build Static --target_os=android --target_arch=arm64 --target_android_output_format=apk
+# 接力方式和 Chromium Android、Brave Linux 一樣：免費 runner 單 job 6 小時，最多 6 棒。
+# 還沒接到每週 Release。先用 workflow_dispatch 試過，確認 APK 能裝再加。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "brave-core 的分支 / tag / commit（留空 = 最新正式版 tag；也可以填 master）"
+        required: false
+        default: ""
+        type: string
+      target_arch:
+        description: "CPU 架構。一般手機用 arm64。這是單一架構 APK，不含 32 位元次 ABI。"
+        required: true
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - arm
+          - x64
+          - x86
+  workflow_call:
+    inputs:
+      source_ref:
+        type: string
+        default: ""
+      target_arch:
+        type: string
+        default: "arm64"
+
+jobs:
+  # 照 chromium 的 resolve：先把要編的版本定下來，後面每一棒都用同一個。
+  # 留空 = brave-browser 最新一個「Release」頻道（非 prerelease）的 tag。
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.r.outputs.ref }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.source_ref }}
+        run: |
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            ref=$(gh api 'repos/brave/brave-browser/releases?per_page=50' \
+              --jq '[.[] | select(.draft == false and .prerelease == false and (.name | startswith("Release")))][0].tag_name')
+          fi
+          if [ -z "$ref" ] || [ "$ref" = "null" ]; then
+            echo "找不到 Brave 正式版 tag，請手動填 source_ref"; exit 1
+          fi
+          # 是 vX.Y.Z 就先確認 brave-core 真的有這個 tag，免得拉完 Chromium 才失敗
+          if [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            git ls-remote --exit-code --tags https://github.com/brave/brave-core.git "refs/tags/$ref" >/dev/null \
+              || { echo "brave-core 沒有 tag $ref"; exit 1; }
+          fi
+          echo "brave-core: $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+  stage1:
+    needs: resolve
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 1
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_os: android
+      target_arch: ${{ inputs.target_arch }}
+
+  stage2:
+    needs: [resolve, stage1]
+    if: needs.stage1.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 2
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_os: android
+      target_arch: ${{ inputs.target_arch }}
+
+  stage3:
+    needs: [resolve, stage2]
+    if: needs.stage2.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 3
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_os: android
+      target_arch: ${{ inputs.target_arch }}
+
+  stage4:
+    needs: [resolve, stage3]
+    if: needs.stage3.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 4
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_os: android
+      target_arch: ${{ inputs.target_arch }}
+
+  stage5:
+    needs: [resolve, stage4]
+    if: needs.stage4.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 5
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_os: android
+      target_arch: ${{ inputs.target_arch }}
+
+  stage6:
+    needs: [resolve, stage5]
+    if: needs.stage5.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage.yml
+    with:
+      stage: 6
+      last_stage: true
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_os: android
+      target_arch: ${{ inputs.target_arch }}

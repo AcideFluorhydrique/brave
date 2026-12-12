@@ -2,7 +2,8 @@ name: Release Brave Origin
 
 # 照 AcideFluorhydrique/chromium 的 release-chromium.yml：
 # 每週檢查 brave-browser 最新的「Release」頻道 tag，這個 repo 還沒有對應的 GitHub Release
-# 就 Linux / Windows 同時接力編譯（macOS 暫停：Brave 的 hermetic Xcode 不公開），編完的平台發到同一個 Release。
+# 就 Linux / Windows / Android 同時接力編譯（macOS 暫停：Brave 的 hermetic Xcode 不公開），編完的平台發到同一個 Release。
+# Android 不是 Origin：buildflags.gni 禁止 is_brave_origin_branded。這裡附的是 arm64 一般 Brave APK。
 # 某個平台失敗時，其他平台照樣發；之後用 force 重跑會用 --clobber 補上。
 
 on:
@@ -75,12 +76,20 @@ jobs:
       source_ref: ${{ needs.check.outputs.version }}
       target_arch: x64
 
+  android:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    uses: ./.github/workflows/build-android.yml
+    with:
+      source_ref: ${{ needs.check.outputs.version }}
+      target_arch: arm64
+
   publish:
-    needs: [check, linux, windows]
+    needs: [check, linux, windows, android]
     # 有一個平台成功就發
     if: >-
       always() && needs.check.outputs.build == 'true' &&
-      (needs.linux.result == 'success' || needs.windows.result == 'success')
+      (needs.linux.result == 'success' || needs.windows.result == 'success' || needs.android.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Download Linux
@@ -97,18 +106,29 @@ jobs:
           name: brave-origin-win-x64
           path: dist
 
+      - name: Download Android
+        if: needs.android.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: brave-android-arm64
+          path: dist
+
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
           LINUX: ${{ needs.linux.result }}
           WINDOWS: ${{ needs.windows.result }}
+          ANDROID: ${{ needs.android.result }}
         run: |
           set -eu
           mkdir -p release
           for f in dist/*; do
             base=$(basename "$f")
-            cp "$f" "release/${base/Brave-Origin-/Brave-Origin-$VERSION-}"
+            case "$base" in
+              *.apk) cp "$f" "release/Brave-$VERSION-android-arm64.apk" ;;
+              *) cp "$f" "release/${base/Brave-Origin-/Brave-Origin-$VERSION-}" ;;
+            esac
           done
           ls -lh release
           # GitHub Release 單一檔案上限 2GiB
@@ -118,19 +138,24 @@ jobs:
             fi
           done
           notes=$(printf '%s\n' \
-            "Brave Origin $VERSION, built from unmodified brave/brave-core (Static config, not an official build) with is_brave_origin_branded=true." \
+            "Built from unmodified brave/brave-core at $VERSION (Static config, not an official build)." \
             "" \
-            "- Linux x64: $LINUX" \
-            "- Windows x64: $WINDOWS" \
+            "- Linux x64 (Brave Origin): $LINUX" \
+            "- Windows x64 (Brave Origin): $WINDOWS" \
+            "- Android arm64 (regular Brave, not Origin): $ANDROID" \
             "" \
-            "Not signed. No Brave API keys, so services that need them (sync, safe browsing keys, etc.) may not work." \
+            "Desktop builds set is_brave_origin_branded=true. Android cannot: that flag is asserted off on Android. The APK is single-ABI arm64, package com.brave.browser_default, signed with Chromium's debug key. It installs beside Play Store Brave." \
+            "" \
+            "Not signed for release. No Brave API keys, so services that need them (sync, safe browsing keys, etc.) may not work." \
             "" \
             "---" \
             "" \
-            "Brave Origin $VERSION，用未修改的 brave/brave-core 以 is_brave_origin_branded=true 編譯（Static，非官方編譯）。" \
-            "沒有簽名，也沒有 Brave 的 API key，需要金鑰的服務可能不能用。")
+            "用未修改的 brave/brave-core $VERSION 編譯（Static，非官方編譯）。" \
+            "桌面版是 Brave Origin。Android 不是：buildflags.gni 不允許手機開 is_brave_origin_branded。APK 是 arm64 單一架構，套件名 com.brave.browser_default，用 Chromium 的 debug 簽名，可以跟 Play 商店的 Brave 並存。" \
+            "沒有正式簽名，也沒有 Brave 的 API key，需要金鑰的服務可能不能用。")
           if gh release view "$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$VERSION" release/* --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$VERSION" -R "$GITHUB_REPOSITORY" --notes "$notes"
           else
             gh release create "$VERSION" release/* -R "$GITHUB_REPOSITORY" \
               --title "Brave Origin $VERSION" --notes "$notes" --target "$GITHUB_REF_NAME"

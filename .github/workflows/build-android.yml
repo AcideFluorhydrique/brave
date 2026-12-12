@@ -11,7 +11,7 @@ name: Build Brave Android
 #   pnpm run init --target_os=android --target_arch=arm64
 #   pnpm run build Static --target_os=android --target_arch=arm64 --target_android_output_format=apk
 # 接力方式和 Chromium Android、Brave Linux 一樣：免費 runner 單 job 6 小時，最多 6 棒。
-# 還沒接到每週 Release。先用 workflow_dispatch 試過，確認 APK 能裝再加。
+# release-brave.yml 每週只附 arm64。其他架構用這個 workflow 手動跑。
 
 on:
   workflow_dispatch:

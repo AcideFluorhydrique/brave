@@ -15,7 +15,7 @@ Free runners cap a job at 6 hours, so each platform is split into up to 6 relay 
 |---|---|---|
 | Build Brave Origin Linux | `ubuntu-latest` | runnable `out/Static` tarball (no `obj/`) |
 | Build Brave Origin Windows | `windows-latest` | runnable `out/Static` tarball. Native, because Brave does not document a Linux-to-Windows cross build |
-| Build Brave Android | `ubuntu-latest` | regular Brave, not Origin. `apks/BraveMono<arch>.apk`. Single-ABI, Chromium debug signature, package `com.brave.browser_default` (installs beside Play Store Brave). Not in the weekly Release yet |
+| Build Brave Android | `ubuntu-latest` | regular Brave, not Origin. `apks/BraveMono<arch>.apk`. Single-ABI, Chromium debug signature, package `com.brave.browser_default` (installs beside Play Store Brave). The weekly Release attaches arm64 only |
 | Build Brave Origin macOS | `ubuntu-latest`, cross-compile | fails immediately: hermetic Xcode is not public |
 | Build Brave Origin macOS (native runner) | `macos-26` | unsigned `.app` zip if the native runner finishes. Not a signed DMG/PKG |
 
@@ -31,7 +31,7 @@ Node is pinned to 26 and pnpm to 11. brave-core master rejects anything else (`d
 
 做法對照 Brave 開發者手冊，另外：
 
-- Android 照手冊在 Linux 上編一般 Brave，不是 Origin（`install-build-deps.sh --android`，`pnpm run build --target_os=android --target_android_output_format=apk`）。預設 `arm64`，單一架構，不編 32 位元次 ABI。產物是 `BraveMono<arch>.apk`，用 Chromium 的 debug 簽名，套件名 `com.brave.browser_default`，可以跟 Play 商店的 Brave 並存。還沒接到每週 Release，先手動跑 `Build Brave Android`。
+- Android 照手冊在 Linux 上編一般 Brave，不是 Origin（`install-build-deps.sh --android`，`pnpm run build --target_os=android --target_android_output_format=apk`）。預設 `arm64`，單一架構，不編 32 位元次 ABI。產物是 `BraveMono<arch>.apk`，用 Chromium 的 debug 簽名，套件名 `com.brave.browser_default`，可以跟 Play 商店的 Brave 並存。每週 Release 會附 arm64；其他架構用 `Build Brave Android` 手動跑。
 - macOS 交叉編譯需要的 hermetic Xcode 對外是 403，`build-macos.yml` 會在 init 之前失敗。另外有 `build-macos-native.yml` 用 `macos-26`。沒有簽名過的 DMG/PKG。
 - Windows 沒有公開的 Linux 交叉編譯流程，所以用免費的 `windows-latest` 原生編。開編前清掉映像裡用不到的 SDK，把磁碟讓給原始碼和 `out/`。沒有 larger runner，也沒有 self-hosted。
 - 免費 runner 單 job 6 小時，所以沿用 Chromium Android 的接力：最多 6 棒，用 artifact 傳遞 `src/` 和 `out/`，編完的那一棒才上傳成品。

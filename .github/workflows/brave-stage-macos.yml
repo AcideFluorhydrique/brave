@@ -132,13 +132,46 @@ jobs:
         working-directory: b/src/brave
         run: |
           set -eux
-          # 只重試一次：init 失敗多半不是網路問題，重跑整個 sync 要再花一兩個小時。
-          for i in 1 2; do
-            pnpm run init --target_os=mac --target_arch="$TARGET_ARCH" --no-history && break
-            [ "$i" = 2 ] && exit 1
-            echo "init 失敗，120 秒後重試"
-            sleep 120
+          # gitPatcher 對每一個 patch 同時 spawn git apply。免費 macos-26 只有 7GB，
+          # 進程一多 posix_spawn 就回 EAGAIN，node 直接退出。前面的 gclient sync 其實已經成功。
+          # 用一個排程過的 git 擋在 PATH 前面，同時最多 8 個。不改 brave-core。
+          mkdir -p "$GITHUB_WORKSPACE/.bin"
+          cat > "$GITHUB_WORKSPACE/.bin/git" <<'SH'
+          #!/bin/bash
+          real=/usr/bin/git
+          dir="${GIT_LIMIT_DIR:-$HOME/.git-limit}"
+          n="${GIT_LIMIT:-8}"
+          mkdir -p "$dir"
+          while true; do
+            for i in $(seq 1 "$n"); do
+              slot="$dir/$i"
+              if mkdir "$slot" 2>/dev/null; then
+                echo $$ > "$slot/pid"
+                "$real" "$@"
+                rc=$?
+                rm -rf "$slot"
+                exit "$rc"
+              fi
+              pid=$(cat "$slot/pid" 2>/dev/null || true)
+              if [ -n "${pid:-}" ] && ! kill -0 "$pid" 2>/dev/null; then
+                rm -rf "$slot"
+              fi
+            done
+            sleep 0.1
           done
+          SH
+          chmod +x "$GITHUB_WORKSPACE/.bin/git"
+          export PATH="$GITHUB_WORKSPACE/.bin:$PATH"
+          if ! pnpm run init --target_os=mac --target_arch="$TARGET_ARCH" --no-history; then
+            if git -C ../src rev-parse --verify HEAD >/dev/null 2>&1; then
+              echo "Chromium 已經在 $(git -C ../src rev-parse --short HEAD)。不再跑 gclient sync --reset，只重試 apply_patches。"
+              pnpm run apply_patches
+            else
+              echo "src 還沒抓完，120 秒後再 init 一次"
+              sleep 120
+              pnpm run init --target_os=mac --target_arch="$TARGET_ARCH" --no-history
+            fi
+          fi
           df -h /System/Volumes/Data
 
       - name: Pack source

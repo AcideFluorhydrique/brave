@@ -2,7 +2,7 @@ name: Build Brave Origin macOS (native runner)
 
 # 用 GitHub 免費的 macos-26（arm64）原生編，系統 Xcode。
 # Linux 交叉編譯需要 Brave 不公開的 hermetic Xcode（403），所以 macOS 改走這裡。
-# 免費 mac runner 只有 3 核，排隊也可能很久，所以給 10 棒。
+# 免費 mac runner 只有 3 核，排隊也可能很久，所以給 15 棒。
 
 on:
   workflow_dispatch:
@@ -145,6 +145,51 @@ jobs:
     uses: ./.github/workflows/brave-stage-macos.yml
     with:
       stage: 10
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage11:
+    needs: [resolve, stage10]
+    if: needs.stage10.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 11
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage12:
+    needs: [resolve, stage11]
+    if: needs.stage11.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 12
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage13:
+    needs: [resolve, stage12]
+    if: needs.stage12.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 13
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage14:
+    needs: [resolve, stage13]
+    if: needs.stage13.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 14
+      source_ref: ${{ needs.resolve.outputs.ref }}
+      target_arch: ${{ inputs.target_arch }}
+
+  stage15:
+    needs: [resolve, stage14]
+    if: needs.stage14.outputs.done != 'true'
+    uses: ./.github/workflows/brave-stage-macos.yml
+    with:
+      stage: 15
       last_stage: true
       source_ref: ${{ needs.resolve.outputs.ref }}
       target_arch: ${{ inputs.target_arch }}

@@ -1,0 +1,587 @@
+name: Brave Origin stage (Windows)
+
+# 官方沒有 Linux → Windows 的交叉編譯手冊（mac 才有），所以在 Windows runner 上原生編。
+# 接力方式和 Linux 相同。Git bash 的 timeout 是 Windows 的 timeout.exe，語意不同，
+# 所以用 python 計時把 pnpm/ninja 停掉，交給下一棒。
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: number
+        required: true
+      last_stage:
+        type: boolean
+        default: false
+      source_ref:
+        type: string
+        required: true
+      target_arch:
+        type: string
+        required: true
+    outputs:
+      done:
+        value: ${{ jobs.build.outputs.done }}
+
+jobs:
+  build:
+    name: win-${{ inputs.target_arch }} stage ${{ inputs.stage }}
+    runs-on: windows-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    env:
+      STAGE: ${{ inputs.stage }}
+      SOURCE_REF: ${{ inputs.source_ref }}
+      TARGET_OS: win
+      TARGET_ARCH: ${{ inputs.target_arch }}
+      # 第 300 分鐘送中斷，最多再等 GRACE_SEC 讓 siso 存狀態（20 分鐘），仍在 6 小時內。
+      NINJA_DEADLINE_MIN: 300
+      GRACE_SEC: 1200
+      DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
+      PYTHONUNBUFFERED: "1"
+      # 見 brave-stage.yml：Release 是官方編譯，要私人金鑰和 ThinLTO，所以用 Static。
+      BUILD_CONFIG: Static
+      # Static 預設 channel 是 development，build 時加 --channel=release 才是穩定版頻道。
+
+    steps:
+      - name: Record start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Git settings
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git config --global core.fscache true
+
+      # 免費 windows-latest 的磁碟被映像裡的 Android / .NET / 工具快取佔掉。
+      # 清掉編譯用不到的，Visual Studio 留下。空間不夠就讓這次編譯自己失敗，不換 runner。
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          function Show-Disk {
+            Get-PSDrive -PSProvider FileSystem |
+              Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          }
+          Write-Host "before"
+          Show-Disk
+          try { Set-MpPreference -DisableRealtimeMonitoring $true } catch {
+            Write-Host "Defender real-time scan stayed on"
+          }
+          $folders = @(
+            "$env:ProgramFiles\Android",
+            "${env:ProgramFiles(x86)}\Android",
+            "C:\Android",
+            "$env:ProgramFiles\Microsoft SQL Server",
+            "${env:ProgramFiles(x86)}\Microsoft SQL Server",
+            "$env:ProgramFiles\PostgreSQL",
+            "${env:ProgramFiles(x86)}\PostgreSQL",
+            "$env:ProgramFiles\Google",
+            "${env:ProgramFiles(x86)}\Google",
+            "$env:ProgramFiles\Amazon",
+            "$env:ProgramFiles\LLVM",
+            "$env:ProgramFiles\Microsoft MPI",
+            "C:\ProgramData\Package Cache",
+            "C:\Strawberry",
+            "C:\mingw64",
+            "C:\ghcup",
+            "C:\hostedtoolcache\windows\go",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\PyPy",
+            "C:\hostedtoolcache\windows\CodeQL"
+          )
+          foreach ($p in $folders) {
+            if (Test-Path $p) {
+              Write-Host "removing $p"
+              Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-ChildItem "C:\hostedtoolcache\windows" -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "Java*" -or $_.Name -like "Boost*" } |
+            ForEach-Object {
+              Write-Host "removing $($_.FullName)"
+              Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          Write-Host "after"
+          Show-Disk
+
+      # Git bash 的 tar 看到 D: 會把它當遠端主機（Cannot connect to D:）。
+      # windows-latest 的 RUNNER_TEMP 在 D:，所以這步用 PowerShell 解 zip。
+      - name: Install zstd
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'zstd.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'zstd'
+          Invoke-WebRequest -Uri 'https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-v1.5.6-win64.zip' -OutFile $zip
+          if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+          Expand-Archive -Path $zip -DestinationPath $dest
+          $exe = Get-ChildItem -Path $dest -Filter zstd.exe -Recurse | Select-Object -First 1
+          if (-not $exe) { throw 'zstd.exe not found in the zip' }
+          $bin = Join-Path $env:GITHUB_WORKSPACE '.bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Copy-Item $exe.FullName (Join-Path $bin 'zstd.exe')
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          & (Join-Path $bin 'zstd.exe') --version
+
+      - name: Visual Studio
+        run: |
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          [ -x "$vswhere" ] || { echo "找不到 vswhere"; exit 1; }
+          "$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+          run_install: false
+
+      - name: Work directory
+        run: mkdir -p "$GITHUB_WORKSPACE/b" "$GITHUB_WORKSPACE/.tmp"
+
+      - name: Clone brave-core
+        if: inputs.stage == 1
+        working-directory: b
+        run: |
+          set -eux
+          # 分支 / tag 用淺層 clone；commit SHA 不能 --branch，改用 fetch。網路暫時性錯誤最多重試 4 次。
+          for i in 1 2 3 4; do
+            rm -rf src/brave
+            if git clone --depth 1 --branch "$SOURCE_REF" https://github.com/brave/brave-core.git src/brave; then
+              break
+            fi
+            rm -rf src/brave
+            git init -q src/brave
+            git -C src/brave remote add origin https://github.com/brave/brave-core.git
+            if git -C src/brave fetch --depth 1 origin "$SOURCE_REF"; then
+              git -C src/brave checkout --detach FETCH_HEAD
+              break
+            fi
+            [ "$i" = 4 ] && { echo "抓不到 brave-core $SOURCE_REF"; exit 1; }
+            echo "clone 失敗，$(( i * 60 )) 秒後重試 ($i/4)"
+            sleep $(( i * 60 ))
+          done
+          git -C src/brave log -1 --format='%H %s'
+          printf 'is_brave_origin_branded=true\n' > src/brave/.env
+
+      - name: Remove Origin paywall (self-build)
+        if: inputs.stage == 1
+        working-directory: b/src/brave
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("browser/ui/views/brave_origin/brave_origin_startup_view.cc")
+          if not p.exists():
+              raise SystemExit(f"File not found: {p}")
+          text = p.read_text(encoding="utf-8")
+          marker = "bool BraveOriginStartupView::ShouldShowDialog(PrefService* local_state) {"
+          if marker not in text:
+              raise SystemExit("ShouldShowDialog not found – upstream changed")
+          # Insert early return right after the opening brace
+          old = marker + "\n  if (g_should_show_dialog_override.has_value()) {"
+          new = marker + "\n  // Self-build patch: skip paywall on all platforms\n  return false;\n  if (g_should_show_dialog_override.has_value()) {"
+          if old not in text:
+              # fallback: just force the function to return false immediately
+              text = text.replace(marker, marker + "\n  return false; // self-build: no paywall", 1)
+          else:
+              text = text.replace(old, new, 1)
+          p.write_text(text, encoding="utf-8")
+          print("Paywall check removed from ShouldShowDialog")
+          PY
+
+      - name: Init
+        if: inputs.stage == 1
+        working-directory: b/src/brave
+        run: |
+          set -eux
+          for i in 1 2 3; do
+            # --no-history：淺層 checkout。完整歷史壓出來約 94GB，上傳就吃掉這一棒的時間。
+            pnpm run init --target_os=win --target_arch="$TARGET_ARCH" --no-history && break
+            [ "$i" = 3 ] && exit 1
+            echo "init 失敗，120 秒後重試（第 $i 次）"
+            sleep 120
+          done
+
+      - name: Pack source
+        if: inputs.stage == 1
+        working-directory: b
+        run: |
+          files=(src)
+          [ -e .gclient ] && files+=(.gclient)
+          [ -e .gclient_entries ] && files+=(.gclient_entries)
+          [ -d depot_tools ] && files+=(depot_tools)
+          mkdir -p "$GITHUB_WORKSPACE/pkg-src"
+          # --format=posix（pax）保存奈秒級 mtime。GNU tar 預設格式只存到秒，還原後每個檔案的
+          # mtime 都和 .siso_fs_state 記錄的對不上，siso 會把 10 萬步全部重編。atime/ctime 不需要，刪掉省空間。
+          tar --format=posix --pax-option=delete=atime,delete=ctime \
+            --exclude=src/out -cf - "${files[@]}" \
+            | zstd -T0 -3 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-src/src.tar.zst."
+          ls -lh "$GITHUB_WORKSPACE/pkg-src"
+
+      - name: Upload source
+        if: inputs.stage == 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-src-win-${{ inputs.target_arch }}
+          path: pkg-src/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Clean source pack
+        if: inputs.stage == 1
+        run: rm -rf pkg-src
+
+      - name: Download source
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: brave-src-win-${{ inputs.target_arch }}
+          path: pkg-src
+
+      - name: Previous stage number
+        id: prev
+        if: inputs.stage > 1
+        run: echo "n=$(( STAGE - 1 ))" >> "$GITHUB_OUTPUT"
+
+      - name: Download previous out
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: brave-out-win-${{ inputs.target_arch }}-${{ steps.prev.outputs.n }}
+          path: pkg-out
+
+      # Git bash 的 tar 預設不建真正的 symlink，而是複製目標檔；目標排在 symlink 後面時就會失敗
+      # （Cannot create symlink ... No such file or directory），tar 回傳 2。
+      # MSYS=winsymlinks:native 改建 Windows 原生 symlink（runneradmin 有權限，可以先指向還不存在的檔案）。
+      # 剩下建不出來的 symlink（約 30 個，都是測試、文件、mac/iOS 用的）不影響編譯，
+      # 所以只有「全部錯誤都是 symlink」時放行，其他錯誤照樣失敗。
+      - name: Restore
+        if: inputs.stage > 1
+        env:
+          MSYS: winsymlinks:native
+        run: |
+          set -eux
+          mkdir -p b
+          cd b
+          extract() {
+            local prefix=$1 err="$GITHUB_WORKSPACE/.tmp/tar-$2.err"
+            set +e
+            for f in "$prefix".*; do cat "$f" && rm -f "$f" || exit 1; done \
+              | zstd -d -T0 | tar -xf - 2> "$err"
+            local rc=("${PIPESTATUS[@]}")
+            set -e
+            cat "$err"
+            echo "cat=${rc[0]} zstd=${rc[1]} tar=${rc[2]}"
+            [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ] || { echo "讀取或解壓縮失敗"; exit 1; }
+            if [ "${rc[2]}" != 0 ]; then
+              if grep -v -e 'Cannot create symlink' -e 'Exiting with failure status due to previous errors' "$err" | grep -q .; then
+                echo "tar 有 symlink 以外的錯誤"; exit 1
+              fi
+              echo "::warning::$(grep -c 'Cannot create symlink' "$err") 個 symlink 沒建出來（不影響編譯）"
+            fi
+          }
+          extract "$GITHUB_WORKSPACE/pkg-src/src.tar.zst" src
+          rm -rf "$GITHUB_WORKSPACE/pkg-src"
+          if [ -d "$GITHUB_WORKSPACE/pkg-out" ] && ls "$GITHUB_WORKSPACE"/pkg-out/out.tar.zst.* >/dev/null 2>&1; then
+            extract "$GITHUB_WORKSPACE/pkg-out/out.tar.zst" out
+          fi
+          rm -rf "$GITHUB_WORKSPACE/pkg-out"
+          df -h .
+
+      # Chromium 的 build/vs_toolchain.py 和 build/toolchain/win/setup_toolchain.py 指定 SDK_VERSION，
+      # 例如 Chromium 158 要 10.0.28000.0，windows-latest 只裝了 10.0.26100。
+      # 版本號直接從原始碼讀，所以要在 init 之後才裝（stage 2+ 從還原的原始碼讀）。
+      # 下載網址和 SHA256 來自 winget-pkgs 的 Microsoft.WindowsSDK.<版本> manifest。
+      # /features + 會裝全部元件，包含 Chromium 需要的 Debugging Tools for Windows（dbghelp.dll）。
+      - name: Windows SDK
+        shell: pwsh
+        working-directory: b/src
+        run: |
+          $line = Select-String -Path build/vs_toolchain.py -Pattern "^SDK_VERSION = '([0-9.]+)'" | Select-Object -First 1
+          if (-not $line) { throw "build/vs_toolchain.py 裡找不到 SDK_VERSION" }
+          $ver = $line.Matches[0].Groups[1].Value          # 例如 10.0.28000.0
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $dbghelp = "$kits\Debuggers\x64\dbghelp.dll"
+          Write-Host "Chromium 要的 SDK: $ver"
+          if ((Test-Path "$kits\Include\$ver\um") -and (Test-Path $dbghelp)) {
+            Write-Host "已經有 SDK $ver 和 Debugging Tools"
+            exit 0
+          }
+          $build = $ver.Split('.')[2]                     # 28000
+          $id = "Microsoft.WindowsSDK.10.0.$build"
+          # 從 winget-pkgs 抓最新一版的 installer manifest，拿網址和 SHA256
+          $api = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/m/Microsoft/WindowsSDK/10/0/$build"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'brave-origin-ci' }
+          $dirs = Invoke-RestMethod -Headers $headers -Uri $api | Where-Object { $_.type -eq 'dir' }
+          $latest = $dirs | Sort-Object { [version]$_.name } | Select-Object -Last 1
+          if (-not $latest) { throw "winget-pkgs 沒有 $id" }
+          $yamlUrl = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/m/Microsoft/WindowsSDK/10/0/$build/$($latest.name)/$id.installer.yaml"
+          $yaml = (Invoke-WebRequest -UseBasicParsing -Uri $yamlUrl).Content
+          $url = [regex]::Match($yaml, 'InstallerUrl:\s*(\S+)').Groups[1].Value
+          $sha = [regex]::Match($yaml, 'InstallerSha256:\s*(\S+)').Groups[1].Value
+          if (-not $url -or -not $sha) { throw "manifest 裡沒有 InstallerUrl / InstallerSha256" }
+          Write-Host "$id $($latest.name): $url"
+          $exe = Join-Path $env:RUNNER_TEMP 'winsdksetup.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe
+          $got = (Get-FileHash -Algorithm SHA256 $exe).Hash
+          if ($got -ne $sha.ToUpper()) { throw "SHA256 不符: $got != $sha" }
+          $log = Join-Path $env:RUNNER_TEMP 'winsdk.log'
+          $p = Start-Process -FilePath $exe -ArgumentList '/features', '+', '/q', '/norestart', '/log', $log -Wait -PassThru
+          Write-Host "winsdksetup exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+            Get-Content $log -Tail 50 -ErrorAction SilentlyContinue
+            throw "Windows SDK 安裝失敗"
+          }
+          if (-not (Test-Path "$kits\Include\$ver\um")) { throw "裝完還是沒有 $kits\Include\$ver\um" }
+          if (-not (Test-Path $dbghelp)) { throw "裝完還是沒有 $dbghelp（Debugging Tools）" }
+          Get-ChildItem "$kits\Include" | Select-Object Name
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # The devtools-frontend build hardlinks Brave files into src/ (not out/) at
+      # build time: brave/chromium_src/.../X.ts -> .../X.patch.ts and
+      # brave/third_party/devtools-frontend/... -> third_party/devtools-frontend/...
+      # The source pack is made before stage 1 builds, so later stages lack them
+      # while siso thinks the producing actions are up to date (TS7016 in
+      # *_node_typecheck). Recreate them before every build.
+      - name: Recreate devtools hardlinks
+        working-directory: b/src
+        run: |
+          python - <<'PY'
+          import os, re
+          def link(src, dst):
+              if os.path.exists(dst):
+                  if os.path.samefile(src, dst):
+                      return
+                  os.unlink(dst)
+              os.link(src, dst)
+              print("link", dst)
+          base = os.path.join("brave", "chromium_src")
+          for root, _, files in os.walk(os.path.join(base, "third_party", "devtools-frontend")):
+              for n in files:
+                  if not n.endswith(".ts") or n.endswith(".d.ts"):
+                      continue
+                  o = os.path.join(root, n)
+                  orig = os.path.relpath(o, base)
+                  if os.path.exists(orig):
+                      link(o, re.sub(r"\.ts$", ".patch.ts", orig))
+          base = "brave"
+          for root, _, files in os.walk(os.path.join(base, "third_party", "devtools-frontend")):
+              for n in files:
+                  if not n.endswith(".ts"):
+                      continue
+                  o = os.path.join(root, n)
+                  dst = os.path.relpath(o, base)
+                  if os.path.isdir(os.path.dirname(dst)):
+                      link(o, dst)
+          PY
+
+      - name: Build
+        id: build
+        working-directory: b/src/brave
+        run: |
+          set -eux
+          now=$(date +%s)
+          deadline=$(( JOB_START + NINJA_DEADLINE_MIN * 60 ))
+          remaining=$(( deadline - now ))
+          echo "這棒可用時間: $(( remaining / 60 )) 分鐘"
+          if [ "$remaining" -lt 600 ]; then
+            echo "done=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Windows 的 timeout.exe 不是 GNU timeout，用 python 計時。時間到對 build 的 process group 送 Ctrl+Break，
+          # siso（Go）會當成中斷正常收尾；pnpm.cmd 若卡在「Terminate batch job」提示也沒關係，只等 siso.exe 結束。
+          # siso 只在正常結束時才把狀態（.siso_fs_state 等）寫進 out/。被 SIGKILL 的話狀態沒存，
+          # 下一棒拿到的 out/ 雖然有 .o，siso 不認得，會從頭重編（之前每棒都卡在 ~3 萬步就是這樣）。
+          # 所以時間到先溫和中斷，最多等 GRACE 秒讓 siso 收尾，再打包 out/。
+          cat > "$GITHUB_WORKSPACE/.tmp/deadline.py" <<'PY'
+          import os, signal, subprocess, sys, time
+
+          # Usage: deadline.py <deadline_epoch> <grace_seconds> <cmd...>
+          # At the deadline, interrupt the build gently (SIGINT to its process group on POSIX,
+          # Ctrl+Break to its new process group on Windows) so siso can exit cleanly and write
+          # its state (.siso_fs_state etc.) into out/; otherwise the next stage rebuilds everything.
+          # Force-kill only if it is still running after <grace_seconds>.
+          # Exit code: the build's own code if it finished, 124 if it stopped cleanly, 137 if killed.
+          deadline = int(sys.argv[1])
+          grace = int(sys.argv[2])
+          cmd = sys.argv[3:]
+          nt = os.name == "nt"
+          if nt and os.path.splitext(cmd[0])[1] == "":
+              cmd[0] += ".cmd"  # CreateProcess ignores PATHEXT; pnpm is pnpm.cmd on Windows
+
+          try:
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          except Exception:
+              pass
+
+
+          def log(msg):
+              try:
+                  print(f"[deadline] {msg}", flush=True)
+              except Exception:
+                  pass  # never let logging stop the watchdog
+
+
+          if nt:
+              p = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+          else:
+              p = subprocess.Popen(cmd, start_new_session=True)
+
+
+          def siso_running_nt():
+              out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq siso.exe", "/NH"],
+                                   capture_output=True, text=True).stdout
+              return "siso.exe" in out.lower()
+
+
+          def alive():
+              running = p.poll() is None  # also reaps the zombie
+              if nt:
+                  return running or siso_running_nt()
+              try:
+                  os.killpg(p.pid, 0)
+                  return True
+              except ProcessLookupError:
+                  return running
+              except PermissionError:
+                  return True
+
+
+          while p.poll() is None and time.time() < deadline:
+              time.sleep(15)
+          if p.poll() is not None:
+              sys.exit(p.returncode)
+
+          log(f"deadline reached, interrupting the build; waiting up to {grace // 60} min for siso to save its state")
+          try:
+              if nt:
+                  p.send_signal(signal.CTRL_BREAK_EVENT)
+              else:
+                  os.killpg(p.pid, signal.SIGINT)
+          except OSError as e:
+              log(f"failed to send the interrupt: {e}")
+
+          start = time.time()
+          while time.time() < start + grace:
+              if nt and p.poll() is not None and not siso_running_nt():
+                  break
+              if not nt and not alive():
+                  break
+              time.sleep(10)
+          waited = int(time.time() - start)
+
+          if alive():
+              log(f"still running after {waited}s, killing it (siso state may be lost; the next stage may rebuild)")
+              if nt:
+                  subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+                  subprocess.run(["taskkill", "/F", "/IM", "siso.exe"], capture_output=True)
+              else:
+                  try:
+                      os.killpg(p.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+              try:
+                  p.wait(60)
+              except subprocess.TimeoutExpired:
+                  pass
+              sys.exit(137)
+
+          log(f"build stopped cleanly within {waited}s")
+          sys.exit(124)
+          PY
+          echo "siso 狀態檔："; ls -la ../out/*/.siso_* 2>/dev/null || echo "（沒有）"
+          set +e
+          python "$GITHUB_WORKSPACE/.tmp/deadline.py" "$deadline" "$GRACE_SEC" \
+            pnpm run build "$BUILD_CONFIG" \
+              --channel=release \
+              --target_os=win \
+              --target_arch="$TARGET_ARCH" \
+              --gn is_brave_origin_branded:true \
+              --gn symbol_level:0 \
+              --gn blink_symbol_level:0 \
+              --gn v8_symbol_level:0 \
+              --gn dcheck_always_on:false
+          rc=$?
+          set -e
+          echo "siso 狀態檔："; ls -la ../out/*/.siso_* 2>/dev/null || echo "（沒有）"
+          case $rc in
+            0)   echo "done=true" >> "$GITHUB_OUTPUT" ;;
+            124) echo "時間到，siso 已存好狀態，交給下一棒"; echo "done=false" >> "$GITHUB_OUTPUT" ;;
+            137) echo "::warning::siso 被強制結束，狀態可能沒存，下一棒可能重編"; echo "done=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "build 失敗 (exit $rc)"; exit $rc ;;
+          esac
+
+      - name: Pack out
+        if: steps.build.outputs.done != 'true'
+        working-directory: b
+        run: |
+          if [ ! -d src/out ] || [ -z "$(ls -A src/out 2>/dev/null)" ]; then
+            echo "還沒有 out/"
+            exit 0
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/pkg-out"
+          # --format=posix（pax）保存奈秒級 mtime。GNU tar 預設格式只存到秒，還原後每個檔案的
+          # mtime 都和 .siso_fs_state 記錄的對不上，siso 會把 10 萬步全部重編。atime/ctime 不需要，刪掉省空間。
+          tar --format=posix --pax-option=delete=atime,delete=ctime -cf - src/out | zstd -T0 -1 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-out/out.tar.zst."
+          ls -lh "$GITHUB_WORKSPACE/pkg-out"
+
+      - name: Upload out
+        if: steps.build.outputs.done != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-out-win-${{ inputs.target_arch }}-${{ inputs.stage }}
+          path: pkg-out/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: warn
+
+      - name: Fail if the last stage did not finish
+        if: steps.build.outputs.done != 'true' && inputs.last_stage
+        run: |
+          echo "最後一棒也沒編完。在 build-windows.yml 再加 stage。"
+          exit 1
+
+      - name: Disk usage on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem |
+            Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          Write-Host "GITHUB_WORKSPACE = $env:GITHUB_WORKSPACE"
+          Get-ChildItem -Force $env:GITHUB_WORKSPACE -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $size = (Get-ChildItem $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue |
+              Measure-Object Length -Sum).Sum
+            [pscustomobject]@{ Dir = $_.Name; GB = [math]::Round($size/1GB,1) }
+          } | Sort-Object GB | Format-Table
+
+      - name: Package
+        if: steps.build.outputs.done == 'true'
+        working-directory: b
+        run: |
+          set -eux
+          if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/$BUILD_CONFIG"; else out="src/out/${BUILD_CONFIG}_${TARGET_ARCH}"; fi
+          [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          tar -C "$out" \
+            --exclude=obj --exclude=gen --exclude=thinlto-cache --exclude=pyproto \
+            -cf - . | zstd -T0 -3 > "$GITHUB_WORKSPACE/dist/Brave-Origin-windows-${TARGET_ARCH}.tar.zst"
+          ls -lh "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload package
+        if: steps.build.outputs.done == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-origin-win-${{ inputs.target_arch }}
+          path: dist/
+          if-no-files-found: error

@@ -132,36 +132,48 @@ jobs:
         working-directory: b/src/brave
         run: |
           set -eux
-          # gitPatcher 對每一個 patch 同時 spawn git apply。免費 macos-26 只有 7GB，
-          # 進程一多 posix_spawn 就回 EAGAIN，node 直接退出。前面的 gclient sync 其實已經成功。
-          # 用一個排程過的 git 擋在 PATH 前面，同時最多 8 個。不改 brave-core。
-          mkdir -p "$GITHUB_WORKSPACE/.bin"
-          cat > "$GITHUB_WORKSPACE/.bin/git" <<'SH'
-          #!/bin/bash
-          real=/usr/bin/git
-          dir="${GIT_LIMIT_DIR:-$HOME/.git-limit}"
-          n="${GIT_LIMIT:-8}"
-          mkdir -p "$dir"
-          while true; do
-            for i in $(seq 1 "$n"); do
-              slot="$dir/$i"
-              if mkdir "$slot" 2>/dev/null; then
-                echo $$ > "$slot/pid"
-                "$real" "$@"
-                rc=$?
-                rm -rf "$slot"
-                exit "$rc"
-              fi
-              pid=$(cat "$slot/pid" 2>/dev/null || true)
-              if [ -n "${pid:-}" ] && ! kill -0 "$pid" 2>/dev/null; then
-                rm -rf "$slot"
-              fi
-            done
-            sleep 0.1
-          done
-          SH
-          chmod +x "$GITHUB_WORKSPACE/.bin/git"
-          export PATH="$GITHUB_WORKSPACE/.bin:$PATH"
+          # gitPatcher 先對每一個 patch 同時跑一個 `git apply --numstat`（Promise.all，上千個）。
+          # 每個 git 都要讀 Chromium 的 index，免費 macos-26 只有 3 核、7GB，
+          # 上千個同時跑會把記憶體和行程數吃光，runner 就「lost communication」，連 log 都留不下。
+          # 之前擋在 PATH 前面的 git 包裝器沒用：每個等待中的包裝器本身就是一個行程，
+          # 還每 0.1 秒 fork seq/cat/sleep，反而更糟。
+          # 這裡只改 brave-core 的建置腳本 gitPatcher.js（不是瀏覽器程式碼）：
+          # 把 numstat 那一步限制成同時最多 BRAVE_PATCH_GIT_JOBS 個。上游改了就只發警告，照原樣跑。
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build/commands/lib/gitPatcher.js")
+          t = p.read_text(encoding="utf-8")
+          call = "(await util.runGitAsync(this.repoPath, applyStatArgs))"
+          anchor = "const applyArgs = "
+          if call in t and anchor in t:
+              limiter = (
+                  "const gitJobsLimit = Math.max(1, Number(process.env.BRAVE_PATCH_GIT_JOBS) || 4)\n"
+                  "let gitJobsActive = 0\n"
+                  "const gitJobsQueue = []\n"
+                  "async function withGitJobSlot(fn) {\n"
+                  "  if (gitJobsActive >= gitJobsLimit) {\n"
+                  "    // 等前一個把位子直接交過來，不重新搶，數量不會超過上限\n"
+                  "    await new Promise((resolve) => gitJobsQueue.push(resolve))\n"
+                  "  } else {\n"
+                  "    gitJobsActive++\n"
+                  "  }\n"
+                  "  try {\n"
+                  "    return await fn()\n"
+                  "  } finally {\n"
+                  "    const next = gitJobsQueue.shift()\n"
+                  "    if (next) next()\n"
+                  "    else gitJobsActive--\n"
+                  "  }\n"
+                  "}\n"
+              )
+              t = t.replace(anchor, limiter + anchor, 1)
+              t = t.replace(call, "(await withGitJobSlot(() => util.runGitAsync(this.repoPath, applyStatArgs)))", 1)
+              p.write_text(t, encoding="utf-8")
+              print("gitPatcher.js: git apply --numstat limited to BRAVE_PATCH_GIT_JOBS")
+          else:
+              print("::warning::gitPatcher.js 跟預期不同，沒有限制並行數")
+          PY
+          export BRAVE_PATCH_GIT_JOBS=4
           if ! pnpm run init --target_os=mac --target_arch="$TARGET_ARCH" --no-history; then
             if git -C ../src rev-parse --verify HEAD >/dev/null 2>&1; then
               echo "Chromium 已經在 $(git -C ../src rev-parse --short HEAD)。不再跑 gclient sync --reset，只重試 apply_patches。"

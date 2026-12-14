@@ -175,24 +175,28 @@ jobs:
         run: |
           set -eux
           python3 - <<'PY'
+          import re
           from pathlib import Path
           p = Path("browser/ui/views/brave_origin/brave_origin_startup_view.cc")
           if not p.exists():
               raise SystemExit(f"File not found: {p}")
           text = p.read_text(encoding="utf-8")
-          marker = "bool BraveOriginStartupView::ShouldShowDialog(PrefService* local_state) {"
-          if marker not in text:
-              raise SystemExit("ShouldShowDialog not found – upstream changed")
-          # Insert early return right after the opening brace
-          old = marker + "\n  if (g_should_show_dialog_override.has_value()) {"
-          new = marker + "\n  // Self-build patch: skip paywall on all platforms\n  return false;\n  if (g_should_show_dialog_override.has_value()) {"
-          if old not in text:
-              # fallback: just force the function to return false immediately
-              text = text.replace(marker, marker + "\n  return false; // self-build: no paywall", 1)
-          else:
-              text = text.replace(old, new, 1)
+          # 只換掉 ShouldShowDialog 最後那一行「沒買就顯示」的判斷，其他照舊。
+          # 不能在函式開頭插 return false：後面的程式碼都變成到不了，
+          # Chromium 開了 -Werror,-Wunreachable-code，Windows 第 4 棒就是這樣編不過。
+          final = re.compile(
+              r"return !local_state->GetBoolean\(brave_origin::kOriginPurchaseValidated\) \|\|\s*"
+              r"!HasOriginSkuCredentials\(local_state\);")
+          if len(final.findall(text)) != 1:
+              raise SystemExit("ShouldShowDialog 的購買判斷跟預期不同，上游改了，要重看")
+          text = final.sub("return false;  // self-build: no Origin purchase dialog", text, count=1)
+          # HasOriginSkuCredentials 只有上面那行在用，拿掉之後會是沒用到的函式（-Wunused-function 也是錯誤）。
+          helper = "bool HasOriginSkuCredentials(PrefService* local_state) {"
+          if text.count(helper) != 1:
+              raise SystemExit("找不到 HasOriginSkuCredentials，上游改了，要重看")
+          text = text.replace(helper, "[[maybe_unused]] " + helper, 1)
           p.write_text(text, encoding="utf-8")
-          print("Paywall check removed from ShouldShowDialog")
+          print("ShouldShowDialog now returns false after the test hooks")
           PY
 
       - name: Init

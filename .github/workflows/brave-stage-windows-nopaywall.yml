@@ -576,11 +576,20 @@ jobs:
           set -eux
           if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/$BUILD_CONFIG"; else out="src/out/${BUILD_CONFIG}_${TARGET_ARCH}"; fi
           [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          tar -C "$out" \
-            --exclude=obj --exclude=gen --exclude=thinlto-cache --exclude=pyproto \
-            -cf - . | zstd -T0 -3 > "$GITHUB_WORKSPACE/dist/Brave-Origin-windows-${TARGET_ARCH}.tar.zst"
-          ls -lh "$GITHUB_WORKSPACE/dist"
+          pkg="Brave-Origin-windows-${TARGET_ARCH}"
+          dest="$GITHUB_WORKSPACE/dist/$pkg"
+          mkdir -p "$dest"
+          # 直接放成資料夾上傳，下載的 zip 裡就是程式本身，不再是壓縮包裡套 .tar.zst。
+          # 只收一般檔案：symlink 不收（裡面有指向 /tmp 之類的連結，Windows 解壓會報錯、防毒會擋），
+          # 編譯過程的中間檔（ninja、siso 狀態、.lib、.pdb 等）也不收，執行時用不到。
+          (cd "$out" && find . \( -path ./obj -o -path ./gen -o -path ./thinlto-cache -o -path ./pyproto -o -path ./clang-crashreports \) -prune \
+              -o -type f ! -name '*.ninja' ! -name '*.ninja_deps' ! -name '.ninja_*' ! -name '.siso_*' ! -name 'siso_*' \
+              ! -name 'args.gn' ! -name '*.rsp' ! -name '*.pdb' ! -name '*.ilk' ! -name '*.exp' ! -name '*.lib' -print0) \
+            | tar -C "$out" --null -T - -cf - | tar -C "$dest" -xf -
+          [ -f "$dest/brave.exe" ] || { echo "找不到 brave.exe"; ls "$dest"; exit 1; }
+          links=$(find "$dest" -type l | wc -l)
+          [ "$links" = 0 ] || { echo "還有 $links 個 symlink"; find "$dest" -type l | head; exit 1; }
+          du -sh "$dest"
 
       - name: Upload package
         if: steps.build.outputs.done == 'true'

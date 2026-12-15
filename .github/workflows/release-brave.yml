@@ -125,6 +125,11 @@ jobs:
           mkdir -p release
           for f in dist/*; do
             base=$(basename "$f")
+            # Windows 的 artifact 是資料夾，Release 只能放檔案，在這裡壓成一個 zip
+            if [ -d "$f" ]; then
+              (cd dist && zip -qr "../release/${base/Brave-Origin-/Brave-Origin-$VERSION-}.zip" "$base")
+              continue
+            fi
             case "$base" in
               *.apk) cp "$f" "release/Brave-$VERSION-android-arm64.apk" ;;
               *) cp "$f" "release/${base/Brave-Origin-/Brave-Origin-$VERSION-}" ;;

@@ -564,10 +564,21 @@ jobs:
             cp -v "${apks[@]}" "$GITHUB_WORKSPACE/dist/"
           else
             # 不跑 create_dist：它會重跑 gn gen，args 一變 ninja 會整包重編。
-            # 這個目錄可以直接 ./brave 啟動。
-            tar -C "$out" \
-              --exclude=obj --exclude=gen --exclude=thinlto-cache --exclude=pyproto \
-              -cf - . | zstd -T0 -3 > "$GITHUB_WORKSPACE/dist/Brave-Origin-linux-${TARGET_ARCH}.tar.zst"
+            # 只收執行要用的一般檔案，放進 Brave-Origin-linux-<arch>/，解開後 ./brave 啟動。
+            # 不收：symlink（siso.INFO 指向 runner 的暫存目錄）、編譯工具（各種 generator、mksnapshot、protoc…）、
+            # siso / ninja 狀態、*.runtime_deps、Rust 測試清單、編 host 工具用的子目錄，還有跟 brave 一模一樣的 chrome。
+            # tar 保留執行權限，所以 Linux 還是用 tar，不用 zip。
+            pkg="Brave-Origin-linux-${TARGET_ARCH}"
+            list="$RUNNER_TEMP/pkg-files.txt"
+            (cd "$out" && find . -type f | sed 's|^\./||') \
+              | grep -Ev '^(obj|gen|thinlto-cache|pyproto|clang_x64[^/]*|local_rustc_sysroot|jsproto|clang-crashreports)/' \
+              | grep -Ev '(^|/)(\.ninja_[^/]*|\.siso_[^/]*|siso[._][^/]*|[^/]*\.ninja|[^/]*\.ninja\.d|[^/]*\.ninja\.stamp|[^/]*\.stamp|[^/]*\.runtime_deps|[^/]*__rust_unittest_exes\.txt|[^/]*\.TOC|[^/]*\.info|args\.gn|args_generated\.gni|gn_logs\.txt|indexer_ts_files\.txt)$' \
+              | grep -Ev '^(chrome|chrome-wrapper|v8_context_snapshot_generator|code_cache_generator|mksnapshot|torque|bytecode_builtins_list_generator|gen-regexp-special-case|wasm-opt|wasm-bindgen|wasm-pack|protoc|protoc-gen-js|flatc|nasm|brotli|cppgen_plugin|ipc_plugin|proto_extras_plugin|protozero_plugin|protozero_descriptor_diff|character_data_generator|country_native_names_generator|generate_colors_info|make_top_domain_list_variables|top_domain_generator|transport_security_state_generator|root_store_tool|signer_set_tool|wayland_scanner|static-roots\.txt|mobileprovisions\.filelist|\.gitignore|package\.json|[^/]*_tests\.json|gn_args_page_graph\.json|v8_build_config\.json|v8_features\.json)$' \
+              | sort > "$list"
+            grep -qx brave "$list" || { echo "找不到 brave"; exit 1; }
+            wc -l < "$list"
+            tar -C "$out" --transform "s|^|$pkg/|" -T "$list" -cf - \
+              | zstd -T0 -3 > "$GITHUB_WORKSPACE/dist/$pkg.tar.zst"
           fi
           ls -lh "$GITHUB_WORKSPACE/dist"
 

@@ -583,7 +583,7 @@ jobs:
           # 只收一般檔案：symlink 不收（裡面有指向 /tmp 之類的連結，Windows 解壓會報錯、防毒會擋），
           # 編譯過程的中間檔（ninja、siso 狀態、.lib、.pdb 等）也不收，執行時用不到。
           (cd "$out" && find . \( -path ./obj -o -path ./gen -o -path ./thinlto-cache -o -path ./pyproto -o -path ./clang-crashreports \) -prune \
-              -o -type f ! -name '*.ninja' ! -name '*.ninja_deps' ! -name '.ninja_*' ! -name '.siso_*' ! -name 'siso_*' \
+              -o -type f ! -name '*.ninja' ! -name '*.ninja_deps' ! -name '.ninja_*' ! -name '.siso_*' ! -name 'siso_*' ! -name 'siso.*' \
               ! -name 'args.gn' ! -name '*.rsp' ! -name '*.pdb' ! -name '*.ilk' ! -name '*.exp' ! -name '*.lib' -print0) \
             | tar -C "$out" --null -T - -cf - | tar -C "$dest" -xf -
           [ -f "$dest/brave.exe" ] || { echo "找不到 brave.exe"; ls "$dest"; exit 1; }

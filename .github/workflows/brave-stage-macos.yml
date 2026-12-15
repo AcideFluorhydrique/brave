@@ -481,8 +481,16 @@ jobs:
           # host 和 target 都是 mac → 沒有 mac_ 前綴；x64 以外才加 _<arch>（config.ts outputDir）
           if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/$BUILD_CONFIG"; else out="src/out/${BUILD_CONFIG}_${TARGET_ARCH}"; fi
           [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
-          app=$(find "$out" -maxdepth 1 -name '*.app' -type d | head -1)
-          [ -n "$app" ] || { echo "找不到 .app"; ls "$out"; exit 1; }
+          # 輸出目錄最上層有好幾個 .app：主程式和各種 Helper.app。
+          # 只取「不是 Helper、而且有 Contents/Frameworks」的那一個，必須剛好一個。
+          apps=()
+          while IFS= read -r -d '' a; do
+            case "$(basename "$a")" in *Helper*.app) continue ;; esac
+            [ -d "$a/Contents/Frameworks" ] && apps+=("$a")
+          done < <(find "$out" -maxdepth 1 -name '*.app' -type d -print0)
+          [ "${#apps[@]}" = 1 ] || { echo "主程式 .app 應該剛好一個，找到 ${#apps[@]} 個："; ls -d "$out"/*.app; exit 1; }
+          app="${apps[0]}"
+          echo "打包 $app"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           # ditto 保留 macOS 的權限、symlink、擴充屬性，解開後可以直接執行
           ditto -c -k --keepParent "$app" "$GITHUB_WORKSPACE/dist/Brave-Origin-mac-${TARGET_ARCH}.zip"

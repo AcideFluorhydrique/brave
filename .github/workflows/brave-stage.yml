@@ -543,9 +543,16 @@ jobs:
           fi
           [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
           if [ "$TARGET_OS" = "mac" ]; then
-            # 最淺的那個 .app 才是主程式，不是裡面的 Helper.app
-            app=$(find "$out" -name '*.app' -type d -printf '%d %p\n' | sort -n | head -1 | cut -d' ' -f2-)
-            [ -n "$app" ] || { echo "找不到 .app"; exit 1; }
+            # 輸出目錄最上層有好幾個 .app：主程式和各種 Helper.app。
+            # 只取「不是 Helper、而且有 Contents/Frameworks」的那一個，必須剛好一個。
+            apps=()
+            while IFS= read -r -d '' a; do
+              case "$(basename "$a")" in *Helper*.app) continue ;; esac
+              [ -d "$a/Contents/Frameworks" ] && apps+=("$a")
+            done < <(find "$out" -maxdepth 1 -name '*.app' -type d -print0)
+            [ "${#apps[@]}" = 1 ] || { echo "主程式 .app 應該剛好一個，找到 ${#apps[@]} 個："; ls -d "$out"/*.app; exit 1; }
+            app="${apps[0]}"
+            echo "打包 $app"
             (cd "$(dirname "$app")" && zip -r -y "$GITHUB_WORKSPACE/dist/Brave-Origin-mac-${TARGET_ARCH}.zip" "$(basename "$app")")
           elif [ "$TARGET_OS" = "android" ]; then
             # 不跑 create_dist / sign_app：沒有 Brave 的 release keystore。

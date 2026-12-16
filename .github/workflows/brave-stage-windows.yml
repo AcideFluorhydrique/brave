@@ -547,7 +547,9 @@ jobs:
           if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/$BUILD_CONFIG"; else out="src/out/${BUILD_CONFIG}_${TARGET_ARCH}"; fi
           [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
           pkg="Brave-Origin-windows-${TARGET_ARCH}"
-          dest="$GITHUB_WORKSPACE/dist/$pkg"
+          # 用相對路徑：這一步在 b 底下跑，dist 在工作區根目錄。
+          # 不能用 $GITHUB_WORKSPACE，Windows 上是 D:\a\...，GNU tar 會把 "D:" 當成遠端主機而失敗。
+          dest="../dist/$pkg"
           mkdir -p "$dest"
           # 直接放成資料夾上傳，下載的 zip 裡就是程式本身，不再是壓縮包裡套 .tar.zst。
           # 只收一般檔案：symlink 不收（裡面有指向 /tmp 之類的連結，Windows 解壓會報錯、防毒會擋），

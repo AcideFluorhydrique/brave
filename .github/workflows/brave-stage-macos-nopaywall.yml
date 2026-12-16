@@ -1,0 +1,535 @@
+name: Brave Origin stage (macOS native)
+
+# 在 GitHub 的 macOS runner 上原生編，用映像裡的 Xcode（use_system_xcode，不需要 hermetic Xcode）。
+# 免費的 macos-26 是 arm64、3 核、7GB 記憶體，比 Linux runner 慢很多，所以呼叫端給比較多棒。
+# 接力方式和 brave-stage.yml 相同。macOS 內建的 bsdtar / split / 沒有 timeout，
+# 所以用 Homebrew 的 GNU tar / coreutils，和 Linux 的行為一致。
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: number
+        required: true
+      last_stage:
+        type: boolean
+        default: false
+      source_ref:
+        type: string
+        required: true
+      target_arch:
+        type: string
+        required: true
+    outputs:
+      done:
+        value: ${{ jobs.build.outputs.done }}
+
+jobs:
+  build:
+    name: mac-native-${{ inputs.target_arch }} stage ${{ inputs.stage }}
+    runs-on: macos-26
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    env:
+      STAGE: ${{ inputs.stage }}
+      SOURCE_REF: ${{ inputs.source_ref }}
+      TARGET_ARCH: ${{ inputs.target_arch }}
+      # 第 300 分鐘送中斷，最多再等 GRACE_SEC 讓 siso 存狀態（20 分鐘），打包 out/ 約 1 分鐘，仍在 6 小時內。
+      NINJA_DEADLINE_MIN: 300
+      GRACE_SEC: 1200
+      PYTHONUNBUFFERED: "1"
+      # 見 brave-stage.yml：Release 是官方編譯，要私人金鑰和 ThinLTO，所以用 Static + --channel=release。
+      BUILD_CONFIG: Static
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+    steps:
+      - name: Record start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Runner info
+        run: |
+          sw_vers
+          sysctl -n hw.ncpu hw.memsize | awk 'NR==1{print "CPU:", $1} NR==2{printf "RAM: %.1f GB\n", $1/1073741824}'
+          df -h /System/Volumes/Data
+          ls -d /Applications/Xcode*.app
+
+      # 選映像裡最新的正式版 Xcode 26（不要 beta），其他 Xcode、模擬器、Android、.NET 全刪，空間讓給原始碼。
+      - name: Select Xcode and free disk space
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -1)
+          [ -n "$xcode" ] || { echo "::error::找不到 Xcode 26"; ls -d /Applications/Xcode*.app; exit 1; }
+          echo "使用 $xcode"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          for x in /Applications/Xcode*.app; do
+            [ "$(cd "$x" && pwd -P)" = "$(cd "$xcode" && pwd -P)" ] && continue
+            [ -L "$x" ] && continue
+            echo "removing $x"; sudo rm -rf "$x"
+          done
+          xcrun simctl delete all >/dev/null 2>&1 || true
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches \
+            /Library/Developer/CoreSimulator/Profiles/Runtimes \
+            ~/Library/Android /usr/local/share/dotnet ~/.dotnet \
+            /Users/runner/hostedtoolcache/CodeQL /Users/runner/hostedtoolcache/go \
+            /Users/runner/hostedtoolcache/Ruby /Users/runner/hostedtoolcache/PyPy || true
+          df -h /System/Volumes/Data
+          avail=$(df -g /System/Volumes/Data | tail -1 | awk '{print $4}')
+          [ "$avail" -ge 130 ] || echo "::warning::只剩 ${avail}GB。Linux 上 init 完的樹約 98GB，打包時還要再多約 30GB"
+
+      - name: GNU tools
+        run: |
+          brew install coreutils gnu-tar zstd
+          prefix=$(brew --prefix)
+          echo "$prefix/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$prefix/opt/gnu-tar/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Check GNU tools
+        run: tar --version | head -1; split --version | head -1; timeout --version | head -1; zstd --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+          run_install: false
+
+      - name: Work directory
+        run: mkdir -p "$GITHUB_WORKSPACE/b"
+
+      # ---------- stage 1：抓原始碼、init ----------
+
+      - name: Clone brave-core
+        if: inputs.stage == 1
+        working-directory: b
+        run: |
+          set -eux
+          for i in 1 2 3 4; do
+            rm -rf src/brave
+            if git clone --depth 1 --branch "$SOURCE_REF" https://github.com/brave/brave-core.git src/brave; then
+              break
+            fi
+            rm -rf src/brave
+            git init -q src/brave
+            git -C src/brave remote add origin https://github.com/brave/brave-core.git
+            if git -C src/brave fetch --depth 1 origin "$SOURCE_REF"; then
+              git -C src/brave checkout --detach FETCH_HEAD
+              break
+            fi
+            [ "$i" = 4 ] && { echo "抓不到 brave-core $SOURCE_REF"; exit 1; }
+            echo "clone 失敗，$(( i * 60 )) 秒後重試 ($i/4)"
+            sleep $(( i * 60 ))
+          done
+          git -C src/brave log -1 --format='%H %s'
+          printf 'is_brave_origin_branded=true\n' > src/brave/.env
+
+      - name: Remove Origin paywall (self-build)
+        if: inputs.stage == 1
+        working-directory: b/src/brave
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path("browser/ui/views/brave_origin/brave_origin_startup_view.cc")
+          if not p.exists():
+              raise SystemExit(f"File not found: {p}")
+          text = p.read_text(encoding="utf-8")
+          # 只換掉 ShouldShowDialog 最後那一行「沒買就顯示」的判斷，其他照舊。
+          # 不能在函式開頭插 return false：後面的程式碼都變成到不了，
+          # Chromium 開了 -Werror,-Wunreachable-code，Windows 第 4 棒就是這樣編不過。
+          final = re.compile(
+              r"return !local_state->GetBoolean\(brave_origin::kOriginPurchaseValidated\) \|\|\s*"
+              r"!HasOriginSkuCredentials\(local_state\);")
+          if len(final.findall(text)) != 1:
+              raise SystemExit("ShouldShowDialog 的購買判斷跟預期不同，上游改了，要重看")
+          text = final.sub("return false;  // self-build: no Origin purchase dialog", text, count=1)
+          # HasOriginSkuCredentials 只有上面那行在用，拿掉之後會是沒用到的函式（-Wunused-function 也是錯誤）。
+          helper = "bool HasOriginSkuCredentials(PrefService* local_state) {"
+          if text.count(helper) != 1:
+              raise SystemExit("找不到 HasOriginSkuCredentials，上游改了，要重看")
+          text = text.replace(helper, "[[maybe_unused]] " + helper, 1)
+          p.write_text(text, encoding="utf-8")
+          print("ShouldShowDialog now returns false after the test hooks")
+          PY
+
+      - name: Init
+        if: inputs.stage == 1
+        working-directory: b/src/brave
+        run: |
+          set -eux
+          # gitPatcher 先對每一個 patch 同時跑一個 `git apply --numstat`（Promise.all，上千個）。
+          # 每個 git 都要讀 Chromium 的 index，免費 macos-26 只有 3 核、7GB，
+          # 上千個同時跑會把記憶體和行程數吃光，runner 就「lost communication」，連 log 都留不下。
+          # 之前擋在 PATH 前面的 git 包裝器沒用：每個等待中的包裝器本身就是一個行程，
+          # 還每 0.1 秒 fork seq/cat/sleep，反而更糟。
+          # 這裡只改 brave-core 的建置腳本 gitPatcher.js（不是瀏覽器程式碼）：
+          # 把 numstat 那一步限制成同時最多 BRAVE_PATCH_GIT_JOBS 個。上游改了就只發警告，照原樣跑。
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build/commands/lib/gitPatcher.js")
+          t = p.read_text(encoding="utf-8")
+          call = "(await util.runGitAsync(this.repoPath, applyStatArgs))"
+          anchor = "const applyArgs = "
+          if call in t and anchor in t:
+              limiter = (
+                  "const gitJobsLimit = Math.max(1, Number(process.env.BRAVE_PATCH_GIT_JOBS) || 4)\n"
+                  "let gitJobsActive = 0\n"
+                  "const gitJobsQueue = []\n"
+                  "async function withGitJobSlot(fn) {\n"
+                  "  if (gitJobsActive >= gitJobsLimit) {\n"
+                  "    // 等前一個把位子直接交過來，不重新搶，數量不會超過上限\n"
+                  "    await new Promise((resolve) => gitJobsQueue.push(resolve))\n"
+                  "  } else {\n"
+                  "    gitJobsActive++\n"
+                  "  }\n"
+                  "  try {\n"
+                  "    return await fn()\n"
+                  "  } finally {\n"
+                  "    const next = gitJobsQueue.shift()\n"
+                  "    if (next) next()\n"
+                  "    else gitJobsActive--\n"
+                  "  }\n"
+                  "}\n"
+              )
+              t = t.replace(anchor, limiter + anchor, 1)
+              t = t.replace(call, "(await withGitJobSlot(() => util.runGitAsync(this.repoPath, applyStatArgs)))", 1)
+              p.write_text(t, encoding="utf-8")
+              print("gitPatcher.js: git apply --numstat limited to BRAVE_PATCH_GIT_JOBS")
+          else:
+              print("::warning::gitPatcher.js 跟預期不同，沒有限制並行數")
+          PY
+          export BRAVE_PATCH_GIT_JOBS=4
+          if ! pnpm run init --target_os=mac --target_arch="$TARGET_ARCH" --no-history; then
+            if git -C ../src rev-parse --verify HEAD >/dev/null 2>&1; then
+              echo "Chromium 已經在 $(git -C ../src rev-parse --short HEAD)。不再跑 gclient sync --reset，只重試 apply_patches。"
+              pnpm run apply_patches
+            else
+              echo "src 還沒抓完，120 秒後再 init 一次"
+              sleep 120
+              pnpm run init --target_os=mac --target_arch="$TARGET_ARCH" --no-history
+            fi
+          fi
+          df -h /System/Volumes/Data
+
+      - name: Pack source
+        if: inputs.stage == 1
+        working-directory: b
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/pkg-src"
+          files=(src)
+          [ -e .gclient ] && files+=(.gclient)
+          [ -e .gclient_entries ] && files+=(.gclient_entries)
+          [ -d depot_tools ] && files+=(depot_tools)
+          # --format=posix（pax）保存奈秒級 mtime。GNU tar 預設格式只存到秒，還原後每個檔案的
+          # mtime 都和 .siso_fs_state 記錄的對不上，siso 會把 10 萬步全部重編。atime/ctime 不需要，刪掉省空間。
+          tar --format=posix --pax-option=delete=atime,delete=ctime \
+            --exclude=src/out -cf - "${files[@]}" \
+            | zstd -T0 -3 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-src/src.tar.zst."
+          ls -lh "$GITHUB_WORKSPACE/pkg-src"
+          df -h /System/Volumes/Data
+
+      - name: Upload source
+        if: inputs.stage == 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-src-macnative-${{ inputs.target_arch }}
+          path: pkg-src/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Clean source pack
+        if: inputs.stage == 1
+        run: rm -rf pkg-src
+
+      # ---------- stage 2+：還原 ----------
+
+      - name: Download source
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: brave-src-macnative-${{ inputs.target_arch }}
+          path: pkg-src
+
+      - name: Previous stage number
+        id: prev
+        if: inputs.stage > 1
+        run: echo "n=$(( STAGE - 1 ))" >> "$GITHUB_OUTPUT"
+
+      - name: Download previous out
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: brave-out-macnative-${{ inputs.target_arch }}-${{ steps.prev.outputs.n }}
+          path: pkg-out
+
+      - name: Restore
+        if: inputs.stage > 1
+        run: |
+          set -eux
+          cd b
+          for f in "$GITHUB_WORKSPACE"/pkg-src/src.tar.zst.*; do cat "$f"; rm -f "$f"; done \
+            | zstd -d -T0 | tar -xf -
+          rm -rf "$GITHUB_WORKSPACE/pkg-src"
+          if [ -d "$GITHUB_WORKSPACE/pkg-out" ] && ls "$GITHUB_WORKSPACE"/pkg-out/out.tar.zst.* >/dev/null 2>&1; then
+            for f in "$GITHUB_WORKSPACE"/pkg-out/out.tar.zst.*; do cat "$f"; rm -f "$f"; done \
+              | zstd -d -T0 | tar -xf -
+          fi
+          rm -rf "$GITHUB_WORKSPACE/pkg-out"
+          df -h /System/Volumes/Data
+
+      # ---------- 編譯 ----------
+
+      # The devtools-frontend build hardlinks Brave files into src/ (not out/) at
+      # build time: brave/chromium_src/.../X.ts -> .../X.patch.ts and
+      # brave/third_party/devtools-frontend/... -> third_party/devtools-frontend/...
+      # The source pack is made before stage 1 builds, so later stages lack them
+      # while siso thinks the producing actions are up to date (TS7016 in
+      # *_node_typecheck). Recreate them before every build.
+      - name: Recreate devtools hardlinks
+        working-directory: b/src
+        run: |
+          python3 - <<'PY'
+          import os, re
+          def link(src, dst):
+              if os.path.exists(dst):
+                  if os.path.samefile(src, dst):
+                      return
+                  os.unlink(dst)
+              os.link(src, dst)
+              print("link", dst)
+          base = os.path.join("brave", "chromium_src")
+          for root, _, files in os.walk(os.path.join(base, "third_party", "devtools-frontend")):
+              for n in files:
+                  if not n.endswith(".ts") or n.endswith(".d.ts"):
+                      continue
+                  o = os.path.join(root, n)
+                  orig = os.path.relpath(o, base)
+                  if os.path.exists(orig):
+                      link(o, re.sub(r"\.ts$", ".patch.ts", orig))
+          base = "brave"
+          for root, _, files in os.walk(os.path.join(base, "third_party", "devtools-frontend")):
+              for n in files:
+                  if not n.endswith(".ts"):
+                      continue
+                  o = os.path.join(root, n)
+                  dst = os.path.relpath(o, base)
+                  if os.path.isdir(os.path.dirname(dst)):
+                      link(o, dst)
+          PY
+
+      - name: Build
+        id: build
+        working-directory: b/src/brave
+        run: |
+          set -eux
+          now=$(date +%s)
+          remaining=$(( JOB_START + NINJA_DEADLINE_MIN * 60 - now ))
+          echo "這棒可用時間: $(( remaining / 60 )) 分鐘"
+          if [ "$remaining" -lt 600 ]; then
+            echo "done=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 不能關 siso：brave 的 chromium_src 覆蓋 C/C++ 檔是靠 siso 的 redirect_cc handler
+          # （brave/build/config/siso/brave_siso_config.star）。改用 ninja 會直接編 Chromium 原檔，
+          # 例如 print_rust_log_ffi.cc 會找不到 ShouldPrintRustLog。
+          # 不傳 concurrent_links（gn 依記憶體自己算）；非官方編譯預設開 DCHECK，關掉。
+          # siso 只在正常結束時才把狀態（.siso_fs_state 等）寫進 out/。被 SIGKILL 的話狀態沒存，
+          # 下一棒拿到的 out/ 雖然有 .o，siso 不認得，會從頭重編（之前每棒都卡在 ~3 萬步就是這樣）。
+          # 所以時間到先溫和中斷，最多等 GRACE 秒讓 siso 收尾，再打包 out/。
+          mkdir -p "$GITHUB_WORKSPACE/.tmp"
+          cat > "$GITHUB_WORKSPACE/.tmp/deadline.py" <<'PY'
+          import os, signal, subprocess, sys, time
+
+          # Usage: deadline.py <deadline_epoch> <grace_seconds> <cmd...>
+          # At the deadline, interrupt the build gently (SIGINT to its process group on POSIX,
+          # Ctrl+Break to its new process group on Windows) so siso can exit cleanly and write
+          # its state (.siso_fs_state etc.) into out/; otherwise the next stage rebuilds everything.
+          # Force-kill only if it is still running after <grace_seconds>.
+          # Exit code: the build's own code if it finished, 124 if it stopped cleanly, 137 if killed.
+          deadline = int(sys.argv[1])
+          grace = int(sys.argv[2])
+          cmd = sys.argv[3:]
+          nt = os.name == "nt"
+          if nt and os.path.splitext(cmd[0])[1] == "":
+              cmd[0] += ".cmd"  # CreateProcess ignores PATHEXT; pnpm is pnpm.cmd on Windows
+
+          try:
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          except Exception:
+              pass
+
+
+          def log(msg):
+              try:
+                  print(f"[deadline] {msg}", flush=True)
+              except Exception:
+                  pass  # never let logging stop the watchdog
+
+
+          if nt:
+              p = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+          else:
+              p = subprocess.Popen(cmd, start_new_session=True)
+
+
+          def siso_running_nt():
+              out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq siso.exe", "/NH"],
+                                   capture_output=True, text=True).stdout
+              return "siso.exe" in out.lower()
+
+
+          def alive():
+              running = p.poll() is None  # also reaps the zombie
+              if nt:
+                  return running or siso_running_nt()
+              try:
+                  os.killpg(p.pid, 0)
+                  return True
+              except ProcessLookupError:
+                  return running
+              except PermissionError:
+                  return True
+
+
+          while p.poll() is None and time.time() < deadline:
+              time.sleep(15)
+          if p.poll() is not None:
+              sys.exit(p.returncode)
+
+          log(f"deadline reached, interrupting the build; waiting up to {grace // 60} min for siso to save its state")
+          try:
+              if nt:
+                  p.send_signal(signal.CTRL_BREAK_EVENT)
+              else:
+                  os.killpg(p.pid, signal.SIGINT)
+          except OSError as e:
+              log(f"failed to send the interrupt: {e}")
+
+          start = time.time()
+          while time.time() < start + grace:
+              if nt and p.poll() is not None and not siso_running_nt():
+                  break
+              if not nt and not alive():
+                  break
+              time.sleep(10)
+          waited = int(time.time() - start)
+
+          if alive():
+              log(f"still running after {waited}s, killing it (siso state may be lost; the next stage may rebuild)")
+              if nt:
+                  subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+                  subprocess.run(["taskkill", "/F", "/IM", "siso.exe"], capture_output=True)
+              else:
+                  try:
+                      os.killpg(p.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+              try:
+                  p.wait(60)
+              except subprocess.TimeoutExpired:
+                  pass
+              sys.exit(137)
+
+          log(f"build stopped cleanly within {waited}s")
+          sys.exit(124)
+          PY
+          echo "siso 狀態檔："; ls -la ../out/*/.siso_* 2>/dev/null || echo "（沒有）"
+          set +e
+          python3 "$GITHUB_WORKSPACE/.tmp/deadline.py" "$(( JOB_START + NINJA_DEADLINE_MIN * 60 ))" "$GRACE_SEC" \
+            pnpm run build "$BUILD_CONFIG" \
+              --channel=release \
+              --target_os=mac \
+              --target_arch="$TARGET_ARCH" \
+              --gn is_brave_origin_branded:true \
+              --gn symbol_level:0 \
+              --gn blink_symbol_level:0 \
+              --gn v8_symbol_level:0 \
+              --gn dcheck_always_on:false \
+              --gn enable_dsyms:false
+          rc=$?
+          set -e
+          echo "siso 狀態檔："; ls -la ../out/*/.siso_* 2>/dev/null || echo "（沒有）"
+          case $rc in
+            0)   echo "done=true" >> "$GITHUB_OUTPUT" ;;
+            124) echo "時間到，siso 已存好狀態，交給下一棒"; echo "done=false" >> "$GITHUB_OUTPUT" ;;
+            137) echo "::warning::siso 被強制結束，狀態可能沒存，下一棒可能重編"; echo "done=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "build 失敗 (exit $rc)"; exit $rc ;;
+          esac
+
+      - name: Pack out
+        if: steps.build.outputs.done != 'true'
+        working-directory: b
+        run: |
+          if [ ! -d src/out ] || [ -z "$(ls -A src/out 2>/dev/null)" ]; then
+            echo "還沒有 out/，下一棒只還原 src/"
+            exit 0
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/pkg-out"
+          # --format=posix（pax）保存奈秒級 mtime。GNU tar 預設格式只存到秒，還原後每個檔案的
+          # mtime 都和 .siso_fs_state 記錄的對不上，siso 會把 10 萬步全部重編。atime/ctime 不需要，刪掉省空間。
+          tar --format=posix --pax-option=delete=atime,delete=ctime -cf - src/out | zstd -T0 -1 | split -b 1900M -d - "$GITHUB_WORKSPACE/pkg-out/out.tar.zst."
+          ls -lh "$GITHUB_WORKSPACE/pkg-out"
+
+      - name: Upload out
+        if: steps.build.outputs.done != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-out-macnative-${{ inputs.target_arch }}-${{ inputs.stage }}
+          path: pkg-out/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: warn
+
+      - name: Fail if the last stage did not finish
+        if: steps.build.outputs.done != 'true' && inputs.last_stage
+        run: |
+          echo "最後一棒也沒編完。在 build-macos-native.yml 再加 stage。"
+          exit 1
+
+      - name: Disk usage on failure
+        if: failure()
+        run: |
+          df -h
+          du -sh "$GITHUB_WORKSPACE"/* "$GITHUB_WORKSPACE"/.[a-z]* 2>/dev/null | sort -h || true
+
+      # ---------- 編完才打包 ----------
+
+      - name: Package
+        if: steps.build.outputs.done == 'true'
+        working-directory: b
+        run: |
+          set -eux
+          # host 和 target 都是 mac → 沒有 mac_ 前綴；x64 以外才加 _<arch>（config.ts outputDir）
+          if [ "$TARGET_ARCH" = "x64" ]; then out="src/out/$BUILD_CONFIG"; else out="src/out/${BUILD_CONFIG}_${TARGET_ARCH}"; fi
+          [ -d "$out" ] || { echo "找不到 $out"; ls -d src/out/*; exit 1; }
+          # 輸出目錄最上層有好幾個 .app：主程式和各種 Helper.app。
+          # 只取「不是 Helper、而且有 Contents/Frameworks」的那一個，必須剛好一個。
+          apps=()
+          while IFS= read -r -d '' a; do
+            case "$(basename "$a")" in *Helper*.app) continue ;; esac
+            [ -d "$a/Contents/Frameworks" ] && apps+=("$a")
+          done < <(find "$out" -maxdepth 1 -name '*.app' -type d -print0)
+          [ "${#apps[@]}" = 1 ] || { echo "主程式 .app 應該剛好一個，找到 ${#apps[@]} 個："; ls -d "$out"/*.app; exit 1; }
+          app="${apps[0]}"
+          echo "打包 $app"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          # ditto 保留 macOS 的權限、symlink、擴充屬性，解開後可以直接執行
+          ditto -c -k --keepParent "$app" "$GITHUB_WORKSPACE/dist/Brave-Origin-mac-${TARGET_ARCH}.zip"
+          ls -lh "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload package
+        if: steps.build.outputs.done == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brave-origin-macnative-${{ inputs.target_arch }}
+          path: dist/
+          if-no-files-found: error

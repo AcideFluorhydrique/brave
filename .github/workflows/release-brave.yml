@@ -2,9 +2,11 @@ name: Release Brave Origin
 
 # 照 AcideFluorhydrique/chromium 的 release-chromium.yml：
 # 每週檢查 brave-browser 最新的「Release」頻道 tag，這個 repo 還沒有對應的 GitHub Release
-# 就 Linux / Windows / Android 同時接力編譯（macOS 暫停：Brave 的 hermetic Xcode 不公開），編完的平台發到同一個 Release。
+# 就 Linux / Windows / macOS / Android 同時接力編譯，每個平台編完就各自發到同一個 Release，誰先成功誰先發。
+# Windows 和 macOS 用免付費版（只關掉啟動時的 Origin 購買畫面）；Linux 的 Origin 本來就免費，用一般版。
+# macOS 用 GitHub 的原生 mac runner，排隊可能很久。某個平台失敗時，在這次執行按「Re-run failed jobs」，
+# 編完會自動補進同一個 Release；也可以之後用 force 重跑整個，會用 --clobber 覆蓋同名檔案。
 # Android 不是 Origin：buildflags.gni 禁止 is_brave_origin_branded。這裡附的是 arm64 一般 Brave APK。
-# 某個平台失敗時，其他平台照樣發；之後用 force 重跑會用 --clobber 補上。
 
 on:
   schedule:
@@ -71,10 +73,18 @@ jobs:
   windows:
     needs: check
     if: needs.check.outputs.build == 'true'
-    uses: ./.github/workflows/build-windows.yml
+    uses: ./.github/workflows/build-windows-nopaywall.yml
     with:
       source_ref: ${{ needs.check.outputs.version }}
       target_arch: x64
+
+  macos:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    uses: ./.github/workflows/build-macos-native-nopaywall.yml
+    with:
+      source_ref: ${{ needs.check.outputs.version }}
+      target_arch: arm64
 
   android:
     needs: check
@@ -84,84 +94,76 @@ jobs:
       source_ref: ${{ needs.check.outputs.version }}
       target_arch: arm64
 
-  publish:
-    needs: [check, linux, windows, android]
-    # 有一個平台成功就發
-    if: >-
-      always() && needs.check.outputs.build == 'true' &&
-      (needs.linux.result == 'success' || needs.windows.result == 'success' || needs.android.result == 'success')
+  # 每個平台一個發布工作，只等自己的建置，所以先編完的先發。
+  # 自己的建置沒成功就跳過；重跑失敗的建置時，這個工作也會跟著重跑。
+  publish-linux:
+    needs: [check, linux]
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Download Linux
-        if: needs.linux.result == 'success'
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
         with:
           name: brave-origin-linux-x64
           path: dist
-
-      - name: Download Windows
-        if: needs.windows.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: brave-origin-win-x64
-          path: dist
-
-      - name: Download Android
-        if: needs.android.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: brave-android-arm64
-          path: dist
-
-      - name: Create release
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
-          LINUX: ${{ needs.linux.result }}
-          WINDOWS: ${{ needs.windows.result }}
-          ANDROID: ${{ needs.android.result }}
-        run: |
-          set -eu
-          mkdir -p release
-          for f in dist/*; do
-            base=$(basename "$f")
-            # Windows 的 artifact 是資料夾，Release 只能放檔案，在這裡壓成一個 zip
-            if [ -d "$f" ]; then
-              (cd dist && zip -qr "../release/${base/Brave-Origin-/Brave-Origin-$VERSION-}.zip" "$base")
-              continue
-            fi
-            case "$base" in
-              *.apk) cp "$f" "release/Brave-$VERSION-android-arm64.apk" ;;
-              *) cp "$f" "release/${base/Brave-Origin-/Brave-Origin-$VERSION-}" ;;
-            esac
-          done
-          ls -lh release
-          # GitHub Release 單一檔案上限 2GiB
-          for f in release/*; do
-            if [ "$(stat -c %s "$f")" -ge 2147483648 ]; then
-              echo "::error::$f 超過 2GiB，Release 放不下"; exit 1
-            fi
-          done
-          notes=$(printf '%s\n' \
-            "Built from unmodified brave/brave-core at $VERSION (Static config, not an official build)." \
-            "" \
-            "- Linux x64 (Brave Origin): $LINUX" \
-            "- Windows x64 (Brave Origin): $WINDOWS" \
-            "- Android arm64 (regular Brave, not Origin): $ANDROID" \
-            "" \
-            "Desktop builds set is_brave_origin_branded=true. Android cannot: that flag is asserted off on Android. The APK is single-ABI arm64, package com.brave.browser_default, signed with Chromium's debug key. It installs beside Play Store Brave." \
-            "" \
-            "Not signed for release. No Brave API keys, so services that need them (sync, safe browsing keys, etc.) may not work." \
-            "" \
-            "---" \
-            "" \
-            "用未修改的 brave/brave-core $VERSION 編譯（Static，非官方編譯）。" \
-            "桌面版是 Brave Origin。Android 不是：buildflags.gni 不允許手機開 is_brave_origin_branded。APK 是 arm64 單一架構，套件名 com.brave.browser_default，用 Chromium 的 debug 簽名，可以跟 Play 商店的 Brave 並存。" \
-            "沒有正式簽名，也沒有 Brave 的 API key，需要金鑰的服務可能不能用。")
-          if gh release view "$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$VERSION" release/* --clobber -R "$GITHUB_REPOSITORY"
-            gh release edit "$VERSION" -R "$GITHUB_REPOSITORY" --notes "$notes"
-          else
-            gh release create "$VERSION" release/* -R "$GITHUB_REPOSITORY" \
-              --title "Brave Origin $VERSION" --notes "$notes" --target "$GITHUB_REF_NAME"
-          fi
+        run: .github/scripts/publish-release.sh
+
+  publish-windows:
+    needs: [check, windows]
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: brave-origin-win-x64
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: .github/scripts/publish-release.sh
+
+  publish-macos:
+    needs: [check, macos]
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: brave-origin-macnative-arm64
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: .github/scripts/publish-release.sh
+
+  publish-android:
+    needs: [check, android]
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: brave-android-arm64
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: .github/scripts/publish-release.sh

@@ -114,6 +114,14 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: .github/scripts/publish-release.sh
 
+  # 拿剛發佈的 Linux tar.zst 包成 .deb，不重新編譯。失敗不影響 tar.zst。
+  deb:
+    needs: [check, publish-linux]
+    if: needs.check.outputs.build == 'true'
+    uses: ./.github/workflows/package-deb.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+
   publish-windows:
     needs: [check, windows]
     if: needs.check.outputs.build == 'true'

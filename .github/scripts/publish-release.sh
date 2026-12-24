@@ -31,7 +31,7 @@ done
 notes=$(printf '%s\n' \
   "Built from brave/brave-core $VERSION (Static config, not an official build). Each platform is added here as soon as its build finishes; a missing file means that build failed or is still running." \
   "" \
-  "- Linux x64 (Brave Origin): unmodified source. Origin is free to use on Linux." \
+  "- Linux x64 (Brave Origin): unmodified source. Origin is free to use on Linux. The .deb (Debian/Ubuntu) is the same build repackaged as brave-origin-unofficial; it installs beside the official brave-origin and does not update itself." \
   "- Windows x64 and macOS arm64 (Brave Origin): modified. One change only: the Origin purchase dialog at startup is turned off (ShouldShowDialog in brave_origin_startup_view.cc returns false). No Brave server response or subscription credential is faked." \
   "- Android arm64 (regular Brave, not Origin): unmodified source. is_brave_origin_branded is asserted off on Android. Single-ABI arm64 APK, package com.brave.browser_default, signed with Chromium's debug key; it installs beside Play Store Brave." \
   "" \
@@ -41,7 +41,7 @@ notes=$(printf '%s\n' \
   "" \
   "用 brave/brave-core $VERSION 編譯（Static，非官方編譯）。每個平台編完就先放上來，少了哪個檔案，就是那個平台編譯失敗或還在跑。" \
   "" \
-  "- Linux x64（Brave Origin）：原始碼未修改。Origin 在 Linux 上本來就免費。" \
+  "- Linux x64（Brave Origin）：原始碼未修改。Origin 在 Linux 上本來就免費。.deb（Debian/Ubuntu）是同一份編譯結果重新打包，套件名 brave-origin-unofficial，可以跟官方 brave-origin 並存，不會自動更新。" \
   "- Windows x64、macOS arm64（Brave Origin）：有修改。只改一處：關掉啟動時的 Origin 購買畫面（brave_origin_startup_view.cc 的 ShouldShowDialog 回傳 false），沒有偽造 Brave 伺服器回應或訂閱憑證。" \
   "- Android arm64（一般 Brave，不是 Origin）：原始碼未修改。buildflags.gni 不允許手機開 is_brave_origin_branded。arm64 單一架構，套件名 com.brave.browser_default，用 Chromium 的 debug 簽名，可以跟 Play 商店的 Brave 並存。" \
   "" \

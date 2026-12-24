@@ -1,0 +1,63 @@
+name: Package Linux .deb
+
+# 把已經發佈在 Release 裡的 Linux x64 tar.zst 重新包成 .deb，再放回同一個 Release。不重新編譯，幾分鐘就好。
+# release-brave.yml 發完 Linux 後會自動呼叫；也可以手動跑，替舊的 Release 補一個 .deb。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release 的 tag，例如 v1.101.67（留空 = 這個 repo 最新的 Release）"
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Download the Linux tarball
+        run: |
+          set -euo pipefail
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then
+            version=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          fi
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "版本格式不對: '$version'"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          gh release download "$version" -R "$GITHUB_REPOSITORY" \
+            -p "Brave-Origin-$version-linux-x64.tar.zst" -O linux.tar.zst
+
+      - name: Build the .deb
+        run: .github/scripts/make-deb.sh linux.tar.zst "$VERSION" "Brave-Origin-$VERSION-linux-x64.deb"
+
+      # 真的裝起來、開一個網頁，壞掉的 .deb 就不會發出去
+      - name: Install and smoke test
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q "./Brave-Origin-$VERSION-linux-x64.deb"
+          brave-origin-unofficial --version
+          # 不加 --no-sandbox：連 AppArmor 設定檔一起驗證
+          timeout 60 brave-origin-unofficial --headless --user-data-dir="$RUNNER_TEMP/profile" \
+            --dump-dom 'data:text/html,<p id=x></p><script>x.textContent="smoke-"+(40%2B2)</script>' > dom.txt
+          grep -q 'smoke-42' dom.txt
+
+      - name: Upload to the release
+        run: gh release upload "$VERSION" "Brave-Origin-$VERSION-linux-x64.deb" --clobber -R "$GITHUB_REPOSITORY"

@@ -55,9 +55,7 @@ jobs:
           sudo apt-get install -y -q "./Brave-Origin-$VERSION-linux-x64.deb"
           brave-origin-unofficial --version
           # 不加 --no-sandbox：連 AppArmor 設定檔一起驗證
-          timeout 60 brave-origin-unofficial --headless --user-data-dir="$RUNNER_TEMP/profile" \
-            --dump-dom 'data:text/html,<p id=x></p><script>x.textContent="smoke-"+(40%2B2)</script>' > dom.txt
-          grep -q 'smoke-42' dom.txt
+          .github/scripts/smoke-test.sh brave-origin-unofficial
 
       - name: Upload to the release
         run: gh release upload "$VERSION" "Brave-Origin-$VERSION-linux-x64.deb" --clobber -R "$GITHUB_REPOSITORY"

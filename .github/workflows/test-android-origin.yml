@@ -4,6 +4,7 @@ name: Test Android APK in emulator
 # 不能拿 arm64 APK 測：Chromium 會替換 JNI 函式表，模擬器的 arm64 轉譯不支援，一啟動就 SIGSEGV
 # （沒改過的一般版也一樣）。
 # 要測的是 build-android.yml（origin = true、target_arch = x64）的 run ID，
+# 填 official 則測官方 GitHub Release 的 BraveMonox64.apk，當對照組（policy 必須都沒生效）。
 # 手動執行時填 run_id，或把它寫進 .github/android-test-run-id 推上測試分支。
 on:
   workflow_dispatch:
@@ -34,8 +35,17 @@ jobs:
           set -eux
           [ -n "$RUN_ID" ] || RUN_ID=$(cat .github/android-test-run-id)
           mkdir apk
-          gh run download "$RUN_ID" -n brave-origin-android-x64 -D apk
-          mv apk/*.apk apk/app.apk
+          if [ "$RUN_ID" = official ]; then
+            curl -fsSL --retry 3 -o apk/app.apk \
+              https://github.com/brave/brave-browser/releases/download/v1.101.68/BraveMonox64.apk
+            echo "PKG=com.brave.browser" >> "$GITHUB_ENV"
+            echo "MODE=regular" >> "$GITHUB_ENV"
+          else
+            gh run download "$RUN_ID" -n brave-origin-android-x64 -D apk
+            mv apk/*.apk apk/app.apk
+            echo "PKG=com.brave.origin_unofficial" >> "$GITHUB_ENV"
+            echo "MODE=origin" >> "$GITHUB_ENV"
+          fi
           pip install websocket-client
       - name: APK label and package
         run: |
@@ -57,7 +67,7 @@ jobs:
           disk-size: 6G
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          script: python3 .github/scripts/test-android-origin.py apk/app.apk com.brave.origin_unofficial origin out
+          script: python3 .github/scripts/test-android-origin.py apk/app.apk "$PKG" "$MODE" out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

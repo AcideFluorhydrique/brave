@@ -1,0 +1,72 @@
+name: Test Android APK in emulator
+
+# 在 x86_64 模擬器（內建 arm64 轉譯）上裝 arm64 APK，檢查 Origin policy 有沒有真的生效。
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "build-android.yml（origin = true）的 run ID；留空 = 只測 Release 上的一般版（對照組）"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches: [test/clever-volta-miqcoy]
+    paths:
+      - .github/workflows/test-android-origin.yml
+      - .github/scripts/test-android-origin.py
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get APK
+        run: |
+          set -eux
+          mkdir apk
+          if [ -n "$RUN_ID" ]; then
+            gh run download "$RUN_ID" -n brave-origin-android-arm64 -D apk
+            echo "PKG=com.brave.origin_unofficial" >> "$GITHUB_ENV"
+            echo "MODE=origin" >> "$GITHUB_ENV"
+          else
+            gh release download v1.101.68 -p '*android-arm64.apk' -D apk
+            echo "PKG=com.brave.browser_default" >> "$GITHUB_ENV"
+            echo "MODE=regular" >> "$GITHUB_ENV"
+          fi
+          mv apk/*.apk apk/app.apk
+          pip install websocket-client
+      - name: APK label and package
+        run: |
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/aapt2" dump badging apk/app.apk \
+            | grep -E "^(package|application-label:|native-code)"
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test in emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          disk-size: 6G
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: python3 .github/scripts/test-android-origin.py apk/app.apk "$PKG" "$MODE" out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-emulator-test
+          path: out/
+          if-no-files-found: warn

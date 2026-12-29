@@ -25,6 +25,10 @@ on:
       target_arch:
         type: string
         required: true
+      # 只對 Android 有效：套用 patch-android-origin.py，編成 Origin 模式永遠開啟的版本。
+      android_origin:
+        type: boolean
+        default: false
     outputs:
       done:
         value: ${{ jobs.build.outputs.done }}
@@ -41,6 +45,7 @@ jobs:
       SOURCE_REF: ${{ inputs.source_ref }}
       TARGET_OS: ${{ inputs.target_os }}
       TARGET_ARCH: ${{ inputs.target_arch }}
+      ANDROID_ORIGIN: ${{ inputs.target_os == 'android' && inputs.android_origin }}
       # 6 小時上限，扣掉打包和上傳
       # 第 300 分鐘送中斷，最多再等 GRACE_SEC 讓 siso 存狀態（20 分鐘），打包 out/ 約 1 分鐘，仍在 6 小時內。
       NINJA_DEADLINE_MIN: 300
@@ -157,6 +162,20 @@ jobs:
           else
             printf 'is_brave_origin_branded=true\n' > src/brave/.env
           fi
+
+      # 放在子目錄 ci/，checkout 才不會清掉 workspace 裡其他東西。
+      - name: Checkout Origin patch script
+        if: inputs.stage == 1 && env.ANDROID_ORIGIN == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          sparse-checkout: .github/scripts
+
+      - name: Patch Android into Origin mode
+        if: inputs.stage == 1 && env.ANDROID_ORIGIN == 'true'
+        run: |
+          python3 ci/.github/scripts/patch-android-origin.py b/src/brave
+          git -C b/src/brave diff --stat
 
       - name: Init
         if: inputs.stage == 1
@@ -365,6 +384,10 @@ jobs:
               --gn enable_android_secondary_abi:false
               --gn android_static_analysis:off
             )
+            # 獨立套件名，才能跟一般 Brave（com.brave.browser_default）並存。每一棒都要帶，args 一變會整包重編。
+            if [ "$ANDROID_ORIGIN" = "true" ]; then
+              gn_args+=(--gn chrome_public_manifest_package:com.brave.origin_unofficial)
+            fi
           fi
           # siso 只在正常結束時才把狀態（.siso_fs_state 等）寫進 out/。被 SIGKILL 的話狀態沒存，
           # 下一棒拿到的 out/ 雖然有 .o，siso 不認得，會從頭重編（之前每棒都卡在 ~3 萬步就是這樣）。
@@ -561,7 +584,12 @@ jobs:
             shopt -s nullglob
             apks=("$out"/apks/Brave*.apk)
             [ "${#apks[@]}" -gt 0 ] || { echo "找不到 Brave*.apk"; ls -lh "$out/apks" || true; exit 1; }
-            cp -v "${apks[@]}" "$GITHUB_WORKSPACE/dist/"
+            if [ "$ANDROID_ORIGIN" = "true" ]; then
+              [ "${#apks[@]}" = 1 ] || { echo "預期剛好一個 APK"; ls -lh "${apks[@]}"; exit 1; }
+              cp -v "${apks[0]}" "$GITHUB_WORKSPACE/dist/Brave-Origin-android-${TARGET_ARCH}.apk"
+            else
+              cp -v "${apks[@]}" "$GITHUB_WORKSPACE/dist/"
+            fi
           else
             # 不跑 create_dist：它會重跑 gn gen，args 一變 ninja 會整包重編。
             # 只收執行要用的一般檔案，放進 Brave-Origin-linux-<arch>/，解開後 ./brave 啟動。
@@ -586,6 +614,6 @@ jobs:
         if: steps.build.outputs.done == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.target_os == 'android' && format('brave-android-{0}', inputs.target_arch) || format('brave-origin-{0}-{1}', inputs.target_os, inputs.target_arch) }}
+          name: ${{ inputs.target_os == 'android' && !inputs.android_origin && format('brave-android-{0}', inputs.target_arch) || format('brave-origin-{0}-{1}', inputs.target_os, inputs.target_arch) }}
           path: dist/
           if-no-files-found: error

@@ -1,8 +1,9 @@
 name: Build Brave Android
 
-# 不是 Brave Origin。Origin 的獨立品牌只存在桌面版；Android / iOS 開
-# is_brave_origin_branded 會被 buildflags.gni 的 assert 擋下。
-# 手機上的 Origin 是裝進一般 Brave 之後的升級模式，沒有單獨的 Origin APK。
+# 預設是一般 Brave。Android 開 is_brave_origin_branded 會被 buildflags.gni 的 assert 擋下，
+# 手機上的 Origin 是一般 Brave 內建的升級模式（用 policy 關功能）。
+# origin = true 時用 patch-android-origin.py 讓那個模式永遠開啟，換 Origin 圖示和名稱，
+# 套件名 com.brave.origin_unofficial，產物是 brave-origin-android-<arch>。
 # 這裡編的是穩定版原始碼的一般 Brave（Static，套件名 com.brave.browser_default）。
 #
 # 官方 Android 手冊：在 Linux 上編，不要用 macOS runner。
@@ -31,6 +32,11 @@ on:
           - arm
           - x64
           - x86
+      origin:
+        description: "編成 Brave Origin（Origin 模式永遠開啟）"
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       source_ref:
@@ -39,6 +45,9 @@ on:
       target_arch:
         type: string
         default: "arm64"
+      origin:
+        type: boolean
+        default: false
 
 jobs:
   # 照 chromium 的 resolve：先把要編的版本定下來，後面每一棒都用同一個。
@@ -77,6 +86,7 @@ jobs:
       source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: android
       target_arch: ${{ inputs.target_arch }}
+      android_origin: ${{ inputs.origin }}
 
   stage2:
     needs: [resolve, stage1]
@@ -87,6 +97,7 @@ jobs:
       source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: android
       target_arch: ${{ inputs.target_arch }}
+      android_origin: ${{ inputs.origin }}
 
   stage3:
     needs: [resolve, stage2]
@@ -97,6 +108,7 @@ jobs:
       source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: android
       target_arch: ${{ inputs.target_arch }}
+      android_origin: ${{ inputs.origin }}
 
   stage4:
     needs: [resolve, stage3]
@@ -107,6 +119,7 @@ jobs:
       source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: android
       target_arch: ${{ inputs.target_arch }}
+      android_origin: ${{ inputs.origin }}
 
   stage5:
     needs: [resolve, stage4]
@@ -117,6 +130,7 @@ jobs:
       source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: android
       target_arch: ${{ inputs.target_arch }}
+      android_origin: ${{ inputs.origin }}
 
   stage6:
     needs: [resolve, stage5]
@@ -128,3 +142,4 @@ jobs:
       source_ref: ${{ needs.resolve.outputs.ref }}
       target_os: android
       target_arch: ${{ inputs.target_arch }}
+      android_origin: ${{ inputs.origin }}

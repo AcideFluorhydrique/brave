@@ -5,10 +5,12 @@
 origin：Origin policy 必須全部生效；regular：對照組，必須全部沒生效（確認測試分得出兩者）。
 """
 import json
+import re
 import subprocess
 import sys
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import websocket  # pip install websocket-client
@@ -32,7 +34,9 @@ ORIGIN = {
     "brave.stats.reporting_enabled": False,
     "brave.brave_ads.sponsored.enabled": False,
 }
-# 這幾個在一般版的預設值本來就跟 Origin 一樣，不能用來分辨。
+# 不是 policy，只是補丁改了預設值，所以不會標成 managed。
+NOT_POLICY = {"brave.brave_ads.sponsored.enabled"}
+# 一般版的預設值本來就跟 Origin 一樣，對照組只檢查它不是 managed。
 SAME_IN_REGULAR = {"brave.web_discovery_enabled"}
 
 
@@ -79,26 +83,49 @@ def page_text(url):
 
 
 def find(tree, dotted):
-    """prefs-internals 可能把 local state 和 profile 分層放，所以在整棵樹裡找。"""
-    hits = []
+    """prefs-internals 和 local-state 的每個設定都是 {"value": ..., "metadata": [...]}。"""
+    for part in dotted.split("."):
+        if not isinstance(tree, dict) or part not in tree:
+            return None
+        tree = tree[part]
+    return tree if isinstance(tree, dict) and "value" in tree and "metadata" in tree else None
 
-    def walk(node):
-        if not isinstance(node, dict):
-            return
-        cur = node
-        for part in dotted.split("."):
-            if not isinstance(cur, dict) or part not in cur:
-                break
-            cur = cur[part]
-        else:
-            hits.append(cur)
-        if dotted in node:
-            hits.append(node[dotted])
-        for v in node.values():
-            walk(v)
 
-    walk(tree)
-    return hits
+def load(url, name):
+    text = page_text(url)
+    (out / name).write_text(text)
+    return json.loads(text[text.index("{"):text.rindex("}") + 1])
+
+
+def ui_dump():
+    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml", check=False)
+    xml = adb("exec-out", "cat", "/sdcard/ui.xml", check=False).decode(errors="replace")
+    try:
+        return [n.attrib for n in ET.fromstring(xml).iter("node")]
+    except ET.ParseError:
+        return []
+
+
+def menu():
+    """打開主選單，記下看得到的項目。只供參考，不影響結果。"""
+    adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "https://example.com", pkg)
+    time.sleep(12)
+    btn = [n for n in ui_dump() if n.get("resource-id", "").endswith("menu_button")]
+    if not btn:
+        print("找不到選單按鈕")
+        shot("menu")
+        return
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", btn[-1]["bounds"]))
+    adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+    seen = []
+    for i in range(3):
+        time.sleep(3)
+        shot(f"menu{i}")
+        for n in ui_dump():
+            if n.get("text") and n["text"] not in seen:
+                seen.append(n["text"])
+        adb("shell", "input", "swipe", "800", "1900", "800", "900", "400")
+    print("menu:", seen)
 
 
 adb("root", check=False)
@@ -133,19 +160,24 @@ if not any(p["type"] == "page" for p in http("/json/list")):
 policy = page_text("chrome://policy")
 (out / "policy.txt").write_text(policy)
 shot("policy")
-prefs_text = page_text("chrome://prefs-internals")
-(out / "prefs.json").write_text(prefs_text)
+prefs = [load("chrome://prefs-internals", "prefs.json"), load("chrome://local-state", "local-state.json")]
+menu()
 (out / "logcat.txt").write_bytes(adb("logcat", "-d", check=False))
-prefs = json.loads(prefs_text[prefs_text.index("{"):prefs_text.rindex("}") + 1])
 
 bad = 0
 for name, want in ORIGIN.items():
-    if mode == "regular" and name in SAME_IN_REGULAR:
+    hits = [h for h in (find(p, name) for p in prefs) if h]
+    if len(hits) != 1:
+        bad += 1
+        print("FAIL", name, "找到", len(hits), "個")
         continue
-    got = find(prefs, name)
-    ok = bool(got) and all((g == want) == (mode == "origin") for g in got)
+    value, managed = hits[0]["value"], "managed" in hits[0]["metadata"]
+    if mode == "origin":
+        ok = value == want and managed == (name not in NOT_POLICY)
+    else:
+        ok = not managed and (value != want or name in SAME_IN_REGULAR)
     bad += not ok
-    print("ok  " if ok else "FAIL", name, got)
+    print("ok  " if ok else "FAIL", name, value, hits[0]["metadata"])
 if not adb("shell", "pidof", pkg, check=False).strip():
     bad += 1
     print("FAIL 瀏覽器已經不在執行")

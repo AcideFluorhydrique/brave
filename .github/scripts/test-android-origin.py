@@ -47,14 +47,16 @@ def shot(name):
     (out / f"{name}.png").write_bytes(adb("exec-out", "screencap", "-p", check=False))
 
 
-def http(path, method="GET"):
-    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", method=method)
-    return json.load(urllib.request.urlopen(req, timeout=15))
+def http(path):
+    return json.load(urllib.request.urlopen(f"http://127.0.0.1:{PORT}{path}", timeout=15))
 
 
 def page_text(url):
-    target = http(f"/json/new?{url}", "PUT")
-    ws = websocket.create_connection(target["webSocketDebuggerUrl"], timeout=30, suppress_origin=True)
+    # Android 不支援 /json/new（回 500），所以拿現有分頁導覽過去。
+    pages = [p for p in http("/json/list") if p["type"] == "page"]
+    print("pages:", [p["url"] for p in pages])
+    ws = websocket.create_connection(pages[0]["webSocketDebuggerUrl"], timeout=30, suppress_origin=True)
+    ws.send(json.dumps({"id": 1000, "method": "Page.navigate", "params": {"url": url}}))
     # chrome://policy 用 shadow DOM，要自己往裡面走。
     js = """(() => { const w = n => n.nodeType === 3 ? n.data :
       ['SCRIPT','STYLE'].includes(n.nodeName) ? '' :
@@ -70,7 +72,7 @@ def page_text(url):
             if m.get("id") == i:
                 break
         text = m.get("result", {}).get("result", {}).get("value") or ""
-        if len(text.strip()) > 200:
+        if i >= 2 and len(text.strip()) > 200:
             break
     ws.close()
     return text
@@ -122,6 +124,11 @@ else:
     raise SystemExit("瀏覽器 DevTools 沒有起來")
 time.sleep(15)
 shot("start")
+# 沒有分頁時（停在首次執行或分頁總覽）先開一個。
+if not any(p["type"] == "page" for p in http("/json/list")):
+    adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "about:blank", pkg)
+    time.sleep(10)
+    shot("tab")
 
 policy = page_text("chrome://policy")
 (out / "policy.txt").write_text(policy)

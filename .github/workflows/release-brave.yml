@@ -6,7 +6,7 @@ name: Release Brave Origin
 # Windows 和 macOS 用免付費版（只關掉啟動時的 Origin 購買畫面）；Linux 的 Origin 本來就免費，用一般版。
 # macOS 用 GitHub 的原生 mac runner，排隊可能很久。某個平台失敗時，在這次執行按「Re-run failed jobs」，
 # 編完會自動補進同一個 Release；也可以之後用 force 重跑整個，會用 --clobber 覆蓋同名檔案。
-# Android 不是 Origin：buildflags.gni 禁止 is_brave_origin_branded。這裡附的是 arm64 一般 Brave APK。
+# Android 附的是 arm64 的 Timid：一般 Brave 加上永遠開啟的 Origin 模式，名稱和圖示換掉（build-android.yml 的 origin）。
 
 on:
   schedule:
@@ -93,6 +93,7 @@ jobs:
     with:
       source_ref: ${{ needs.check.outputs.version }}
       target_arch: arm64
+      origin: true
 
   # 每個平台一個發布工作，只等自己的建置，所以先編完的先發。
   # 自己的建置沒成功就跳過；重跑失敗的建置時，這個工作也會跟著重跑。
@@ -168,7 +169,7 @@ jobs:
           sparse-checkout: .github/scripts
       - uses: actions/download-artifact@v4
         with:
-          name: brave-android-arm64
+          name: timid-android-arm64
           path: dist
       - name: Publish
         env:

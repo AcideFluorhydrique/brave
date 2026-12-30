@@ -2,8 +2,8 @@ name: Build Brave Android
 
 # 預設是一般 Brave。Android 開 is_brave_origin_branded 會被 buildflags.gni 的 assert 擋下，
 # 手機上的 Origin 是一般 Brave 內建的升級模式（用 policy 關功能）。
-# origin = true 時用 patch-android-origin.py 讓那個模式永遠開啟，換 Origin 圖示和名稱，
-# 套件名 com.brave.origin_unofficial，產物是 brave-origin-android-<arch>。
+# origin = true 時用 patch-android-origin.py 讓那個模式永遠開啟，再用 brand-timid.py 把名稱和圖示換成 Timid，
+# 套件名 io.github.acidefluorhydrique.timid，產物是 timid-android-<arch>。
 # 這裡編的是穩定版原始碼的一般 Brave（Static，套件名 com.brave.browser_default）。
 #
 # 官方 Android 手冊：在 Linux 上編，不要用 macOS runner。
@@ -33,7 +33,7 @@ on:
           - x64
           - x86
       origin:
-        description: "編成 Brave Origin（Origin 模式永遠開啟）"
+        description: "編成 Timid（Origin 模式永遠開啟，換名稱和圖示）"
         required: false
         default: false
         type: boolean

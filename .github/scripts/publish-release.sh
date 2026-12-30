@@ -14,7 +14,7 @@ for f in dist/*; do
     continue
   fi
   case "$base" in
-    *.apk) cp "$f" "release/Brave-$VERSION-android-arm64.apk" ;;
+    *.apk) cp "$f" "release/Timid-$VERSION-android-arm64.apk" ;;
     *) cp "$f" "release/${base/Brave-Origin-/Brave-Origin-$VERSION-}" ;;
   esac
 done
@@ -33,7 +33,7 @@ notes=$(printf '%s\n' \
   "" \
   "- Linux x64 (Brave Origin): unmodified source. Origin is free to use on Linux. The .deb (Debian/Ubuntu) is the same build repackaged as brave-origin-unofficial; it installs beside the official brave-origin and does not update itself." \
   "- Windows x64 and macOS arm64 (Brave Origin): modified. One change only: the Origin purchase dialog at startup is turned off (ShouldShowDialog in brave_origin_startup_view.cc returns false). No Brave server response or subscription credential is faked." \
-  "- Android arm64 (regular Brave, not Origin): unmodified source. is_brave_origin_branded is asserted off on Android. Single-ABI arm64 APK, package com.brave.browser_default, signed with Chromium's debug key; it installs beside Play Store Brave." \
+  "- Android arm64 (Timid): modified, unofficial, not made or endorsed by Brave Software. Brave with its built-in Origin mode always on (Rewards, Wallet, Leo, VPN, News and similar are off), sponsored images off by default, and the name and icons replaced. The local purchase check always returns true; no Brave server response or credential is faked. The changes are patch-android-origin.py, brand-timid.py and timid_strings.py in this repository's .github/scripts (MPL 2.0). Package io.github.acidefluorhydrique.timid, signed with Chromium's debug key; it installs beside Brave." \
   "" \
   "Not signed for release, so Windows SmartScreen and macOS Gatekeeper will warn. On macOS, after unzipping run: xattr -dr com.apple.quarantine \"Brave Origin.app\". No Brave API keys, so services that need them (sync, safe browsing keys, etc.) may not work." \
   "" \
@@ -43,7 +43,7 @@ notes=$(printf '%s\n' \
   "" \
   "- Linux x64（Brave Origin）：原始碼未修改。Origin 在 Linux 上本來就免費。.deb（Debian/Ubuntu）是同一份編譯結果重新打包，套件名 brave-origin-unofficial，可以跟官方 brave-origin 並存，不會自動更新。" \
   "- Windows x64、macOS arm64（Brave Origin）：有修改。只改一處：關掉啟動時的 Origin 購買畫面（brave_origin_startup_view.cc 的 ShouldShowDialog 回傳 false），沒有偽造 Brave 伺服器回應或訂閱憑證。" \
-  "- Android arm64（一般 Brave，不是 Origin）：原始碼未修改。buildflags.gni 不允許手機開 is_brave_origin_branded。arm64 單一架構，套件名 com.brave.browser_default，用 Chromium 的 debug 簽名，可以跟 Play 商店的 Brave 並存。" \
+  "- Android arm64（Timid）：有修改，非官方，與 Brave Software 無關。Brave 內建的 Origin 模式永遠開啟（Rewards、Wallet、Leo、VPN、News 等關閉），贊助圖片預設關閉，名稱和圖示換掉。本地的購買判斷固定回傳 true，沒有偽造 Brave 伺服器回應或憑證。修改內容是這個 repo 的 .github/scripts 裡的 patch-android-origin.py、brand-timid.py、timid_strings.py（MPL 2.0）。套件名 io.github.acidefluorhydrique.timid，用 Chromium 的 debug 簽名，可以跟 Brave 並存。" \
   "" \
   "沒有正式簽名，Windows 和 macOS 會跳出警告。macOS 解壓後先在終端機跑：xattr -dr com.apple.quarantine \"Brave Origin.app\"。沒有 Brave 的 API key，需要金鑰的服務可能不能用。")
 

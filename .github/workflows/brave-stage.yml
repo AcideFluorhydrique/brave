@@ -25,7 +25,7 @@ on:
       target_arch:
         type: string
         required: true
-      # 只對 Android 有效：套用 patch-android-origin.py，編成 Origin 模式永遠開啟的版本。
+      # 只對 Android 有效：套用 patch-android-origin.py 和 brand-timid.py，編成 Origin 模式永遠開啟的 Timid。
       android_origin:
         type: boolean
         default: false
@@ -192,6 +192,14 @@ jobs:
             echo "init 失敗，120 秒後重試（第 $i 次）"
             sleep 120
           done
+
+      # 要在 init 之後：會改 Chromium 的 grit 和 node_modules 裡的圖示庫。
+      - name: Rebrand to Timid
+        if: inputs.stage == 1 && env.ANDROID_ORIGIN == 'true'
+        run: |
+          python3 -m venv .cache/brand
+          .cache/brand/bin/pip install -q pillow==12.0.0 fonttools==4.60.1
+          .cache/brand/bin/python ci/.github/scripts/brand-timid.py b/src
 
       - name: Install build deps
         if: inputs.stage == 1
@@ -389,7 +397,7 @@ jobs:
             )
             # 獨立套件名，才能跟一般 Brave（com.brave.browser_default）並存。每一棒都要帶，args 一變會整包重編。
             if [ "$ANDROID_ORIGIN" = "true" ]; then
-              gn_args+=(--gn chrome_public_manifest_package:com.brave.origin_unofficial)
+              gn_args+=(--gn chrome_public_manifest_package:io.github.acidefluorhydrique.timid)
             fi
           fi
           # siso 只在正常結束時才把狀態（.siso_fs_state 等）寫進 out/。被 SIGKILL 的話狀態沒存，
@@ -589,7 +597,7 @@ jobs:
             [ "${#apks[@]}" -gt 0 ] || { echo "找不到 Brave*.apk"; ls -lh "$out/apks" || true; exit 1; }
             if [ "$ANDROID_ORIGIN" = "true" ]; then
               [ "${#apks[@]}" = 1 ] || { echo "預期剛好一個 APK"; ls -lh "${apks[@]}"; exit 1; }
-              cp -v "${apks[0]}" "$GITHUB_WORKSPACE/dist/Brave-Origin-android-${TARGET_ARCH}.apk"
+              cp -v "${apks[0]}" "$GITHUB_WORKSPACE/dist/Timid-android-${TARGET_ARCH}.apk"
             else
               cp -v "${apks[@]}" "$GITHUB_WORKSPACE/dist/"
             fi
@@ -617,6 +625,6 @@ jobs:
         if: steps.build.outputs.done == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.target_os == 'android' && !inputs.android_origin && format('brave-android-{0}', inputs.target_arch) || format('brave-origin-{0}-{1}', inputs.target_os, inputs.target_arch) }}
+          name: ${{ inputs.target_os == 'android' && format('{0}-android-{1}', inputs.android_origin && 'timid' || 'brave', inputs.target_arch) || format('brave-origin-{0}-{1}', inputs.target_os, inputs.target_arch) }}
           path: dist/
           if-no-files-found: error

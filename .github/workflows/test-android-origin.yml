@@ -41,9 +41,10 @@ jobs:
             echo "PKG=com.brave.browser" >> "$GITHUB_ENV"
             echo "MODE=regular" >> "$GITHUB_ENV"
           else
-            gh run download "$RUN_ID" -n brave-origin-android-x64 -D apk
-            mv apk/*.apk apk/app.apk
-            echo "PKG=com.brave.origin_unofficial" >> "$GITHUB_ENV"
+            gh run download "$RUN_ID" -p "*-android-x64" -D apk
+            mv apk/*/*.apk apk/app.apk
+            aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+            echo "PKG=$("$aapt2" dump packagename apk/app.apk)" >> "$GITHUB_ENV"
             echo "MODE=origin" >> "$GITHUB_ENV"
           fi
           pip install websocket-client

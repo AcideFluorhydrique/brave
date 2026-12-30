@@ -151,6 +151,8 @@ def menu():
 adb("root", check=False)
 adb("wait-for-device")
 print("ABI:", adb("shell", "getprop", "ro.product.cpu.abilist").decode().strip())
+# 模擬器自己的桌面程式偶爾沒回應，對話框會蓋住畫面。瀏覽器當掉由最後的 pidof 檢查。
+adb("shell", "settings", "put", "global", "hide_error_dialogs", "1")
 adb("install", "-r", "-g", apk, timeout=600)
 # 跳過首次執行畫面。userdebug 系統映像上 Chromium 會讀這個檔。
 adb("shell", "echo 'chrome --disable-fre --no-first-run' > /data/local/tmp/chrome-command-line; "

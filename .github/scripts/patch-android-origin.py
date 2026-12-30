@@ -12,6 +12,7 @@ Origin 模式：BraveOriginPolicyManager::IsPurchased() 成立時，Brave 的 po
 每個替換都要求剛好命中一次；上游改了就直接失敗，不要編出一個其實沒生效的 APK。
 """
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -102,3 +103,20 @@ for name in ("res_brave_base", "res_brave_default_base"):
             "Brave Origin",
         ),
     )
+
+# 7. 上游把 Origin 的 mdpi / hdpi app_icon.png 放反了（mdpi 是 72px、hdpi 是 48px），
+#    Android lint 會當成錯誤，整個編譯停在 chrome_public_apk__lint。對調回來；上游修好了就不動。
+def png_width(p):
+    return struct.unpack(">I", p.read_bytes()[16:20])[0]
+
+
+for name in ("res_brave_base", "res_brave_default_base"):
+    base = root / "app/theme/brave_origin/android" / name
+    mdpi, hdpi = (base / f"mipmap-{d}/app_icon.png" for d in ("mdpi", "hdpi"))
+    if (png_width(mdpi), png_width(hdpi)) == (72, 48):
+        m, h = mdpi.read_bytes(), hdpi.read_bytes()
+        mdpi.write_bytes(h)
+        hdpi.write_bytes(m)
+        print("swapped mdpi/hdpi app_icon.png in", name)
+    if (png_width(mdpi), png_width(hdpi)) != (48, 72):
+        raise SystemExit(f"{name}: app_icon.png 尺寸跟預期不同，上游改了，要重看")

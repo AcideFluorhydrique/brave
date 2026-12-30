@@ -22,6 +22,8 @@ KEEP_NAME = re.compile(
 KEEP_TEXT = re.compile(
     r"\bto Brave('s)?( servers)?[.,;]?( to |$)|(sent|sends|send|report\w*|statistics|data) to Brave\b"
     r"|Brave('s)? (servers?|mission|team|support team|employees|privacy policy|terms)\b"
+    # 這裡的 Brave 是搜尋引擎
+    r"|\bsearch (with )?Brave\b|\bBrave search(es)?\b(?! engine)"
     r"|support(ing)? Brave\b|Brave Origin", re.I)
 # 「to Brave」也可能只是「匯入到 Brave」這個瀏覽器
 MOVES = re.compile(r"\b(import|add|switch|welcome|sign in|signed in|back|default browser|copied|move|moved)\b[^.]*\bto Brave\b", re.I)

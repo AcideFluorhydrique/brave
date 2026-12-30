@@ -15,7 +15,7 @@ on:
         type: string
   push:
     branches: [test/clever-volta-miqcoy]
-    paths: [.github/android-test-run-id, .github/scripts/test-android-origin.py]
+    paths: [.github/android-test-run-id, .github/workflows/test-android-origin.yml, .github/scripts/test-android-origin.py]
 
 permissions:
   contents: read

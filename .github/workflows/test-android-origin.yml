@@ -41,8 +41,11 @@ jobs:
             echo "PKG=com.brave.browser" >> "$GITHUB_ENV"
             echo "MODE=regular" >> "$GITHUB_ENV"
           else
-            gh run download "$RUN_ID" -p "*-android-x64" -D apk
-            mv apk/*/*.apk apk/app.apk
+            # 只要成品。brave-src-android-x64 是 20GB 的原始碼暫存包，不能用萬用字元抓。
+            name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+              -q '[.artifacts[].name | select(. == "timid-android-x64" or . == "brave-origin-android-x64")][0]')
+            gh run download "$RUN_ID" -n "$name" -D apk
+            mv apk/*.apk apk/app.apk
             aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
             echo "PKG=$("$aapt2" dump packagename apk/app.apk)" >> "$GITHUB_ENV"
             echo "MODE=origin" >> "$GITHUB_ENV"

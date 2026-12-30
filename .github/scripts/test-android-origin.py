@@ -126,17 +126,22 @@ def menu():
                 seen.append(n["text"])
         adb("shell", "input", "swipe", "800", "1900", "800", "900", "400")
     print("menu:", seen)
-    # 給人看的截圖：確認圖示和名稱（桌面、設定頁、版本頁）
-    adb("shell", "input", "keyevent", "BACK")
-    page_text("chrome://version")
-    shot("version")
-    adb("shell", "am", "start", "-a", "android.intent.action.APPLICATION_PREFERENCES", "-p", pkg, check=False)
-    time.sleep(6)
+    # 給人看的截圖：確認圖示和名稱（設定頁、版本頁、桌面）
+    item = [n for n in ui_dump() if n.get("text") == "Settings"]
+    if item:
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", item[0]["bounds"]))
+        adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+        time.sleep(5)
+    else:
+        print("選單裡找不到 Settings")
     for i in range(4):
         shot(f"settings{i}")
         print(f"settings{i}:", [n["text"] for n in ui_dump() if n.get("text")])
         adb("shell", "input", "swipe", "500", "1900", "500", "500", "500")
         time.sleep(1)
+    adb("shell", "input", "keyevent", "BACK")
+    page_text("chrome://version")
+    shot("version")
     adb("shell", "input", "keyevent", "HOME")
     adb("shell", "input", "swipe", "500", "1900", "500", "300", "300")
     time.sleep(3)

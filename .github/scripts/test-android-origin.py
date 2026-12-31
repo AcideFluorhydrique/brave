@@ -190,15 +190,19 @@ bad = 0
 # 全新安裝第一次啟動時的競爭問題是偶發的，一次抓不到，所以清掉資料多開幾次。
 crashes = 0
 for i in range(10):
-    adb("shell", "pm", "clear", pkg)
     adb("logcat", "-c", check=False)
+    adb("shell", "pm", "clear", pkg)
+    time.sleep(2)
     adb("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")
     time.sleep(8)
-    log = adb("logcat", "-d", "-s", "AndroidRuntime:E", "DEBUG:F", check=False).decode(errors="replace")
-    if "FATAL EXCEPTION" in log or not adb("shell", "pidof", pkg, check=False).strip():
+    log = adb("logcat", "-d", "-b", "all", check=False).decode(errors="replace")
+    fatal = "FATAL EXCEPTION" in log or "Fatal signal" in log
+    if fatal or not adb("shell", "pidof", pkg, check=False).strip():
         crashes += 1
         (out / f"crash{i}.txt").write_text(log)
-        print("cold start crash:", next((x for x in log.splitlines() if "Caused by" in x), log[:300]))
+        why = [x for x in log.splitlines() if re.search(r"Caused by: java|Fatal signal|am_proc_died|am_kill|am_crash", x)
+               and (pkg in x or "Caused by" in x or "Fatal" in x) and "sandboxed" not in x]
+        print("cold start crash:", "fatal" if fatal else "程序不在", why[:3])
 print("ok  " if not crashes else "FAIL", f"cold start: {crashes}/10 crashed")
 bad += bool(crashes)
 for name, want in ORIGIN.items():

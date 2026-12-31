@@ -388,7 +388,8 @@ for d in ("res_brave_base", "res_brave_default_base"):
     for p in sorted(base.glob("mipmap-*/layered_app_icon.png")):
         redraw(p, centered(CAT, 0.52))
     for p in sorted(base.glob("mipmap-*/layered_app_icon_background.png")):
-        redraw(p, lambda w, h: [], "#FFF3E2")
+        # 圓形圖示（多數桌面用這個）的前景是空的，圖案要直接畫在底圖上。
+        redraw(p, centered(CAT, 0.52), "#FFF3E2")
     for p in sorted(base.glob("drawable*/themed_app_icon.xml")):
         redraw_vd(p, centered(mono("#000000"), 0.5))
     sub(base / "values/channel_constants.xml",
@@ -443,6 +444,9 @@ for n, shapes in (("release_favicon_fullheight_color", CAT), ("monochrome_favico
     redraw_vd(nd / f"ic_social_brave_{n}.xml", centered(shapes))
     web = [(d, "currentColor") for d, _ in shapes] if "color" not in n else shapes
     write_svg(nala / f"icons/social-brave-{n.replace('_', '-')}.svg", web)
+# 設定頁「Timid」（原本的 Brave Origin）那一項
+redraw_vd(nd / "ic_product_origin.xml", centered(outline("@color/icon_default")))
+write_svg(nala / "icons/product-origin.svg", [(d, "currentColor") for d, _ in outline("#000000")])
 # 上面那張圖同時被拿來代表 Brave Search，那是 Brave 的服務，不該掛小貓，改用放大鏡。
 quick = core / "browser/quick_search_engines/android/java/src/org/chromium/brave/browser/quick_search_engines"
 for f in ("settings/QuickSearchEnginesAdapter.java", "views/QuickSearchEnginesViewAdapter.java"):

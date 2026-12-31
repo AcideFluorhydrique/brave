@@ -394,6 +394,9 @@ jobs:
               --gn use_debug_fission:false
               --gn enable_android_secondary_abi:false
               --gn android_static_analysis:off
+              # 官方 Release 沒有 Java assert。brave 看到 dcheck_always_on=false 會自動關，但我們是用
+              # --gn 傳的，它看不到。開著的話，啟動時搜尋引擎清單還沒載入完就會偶發閃退。
+              --gn enable_java_asserts:false
             )
             # 獨立套件名，才能跟一般 Brave（com.brave.browser_default）並存。每一棒都要帶，args 一變會整包重編。
             if [ "$ANDROID_ORIGIN" = "true" ]; then

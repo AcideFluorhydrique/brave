@@ -194,11 +194,13 @@ def raster(shapes, w, h, bg=None):
 
 
 count = 0
+written = []
 
 
 def save(img, path):
     global count
     img.save(path)
+    written.append(path)
     count += 1
 
 
@@ -421,9 +423,10 @@ redraw_vd(fre / "onboarding_p3a_illustration.xml", centered(CAT, 0.8))
 redraw_vd(res / "drawable/brave_icon_search.xml", centered(mono("#FF6B6B73")))
 replace_vd_lions(res / "drawable/brave_sync.xml", 3)
 replace_vd_lions(res / "drawable/brave_sync_btn_mobile.xml", 2)
-for n in ("chromelogo16", "ic_chrome"):       # 狀態列通知圖示，系統只看透明度
+# 狀態列通知圖示，系統只看透明度。顏色跟上游一樣一深藍一黑：內容相同的話 lint 會報 IconDuplicates。
+for n, c in (("chromelogo16", "#23253F"), ("ic_chrome", "#000000")):
     for p in sorted((core / "android/java/res").glob(f"drawable-*/{n}.png")):
-        redraw(p, centered(mono("#212121")))
+        redraw(p, centered(mono(c)))
 for pat in ("drawable*-nodpi/widget_preview.png",
             "drawable*-nodpi/ic_quick_action_search_and_bookmark_widget_preview.png",
             "drawable-*/brave_sync_btn_laptop.png", "drawable-*/share_activity_background.png"):
@@ -445,6 +448,15 @@ quick = core / "browser/quick_search_engines/android/java/src/org/chromium/brave
 for f in ("settings/QuickSearchEnginesAdapter.java", "views/QuickSearchEnginesViewAdapter.java"):
     sub(quick / f, ("R.drawable.ic_social_brave_release_favicon_fullheight_color", "R.drawable.ic_search"))
 print("icons written:", count)
+
+# lint 的 IconDuplicates：不同名稱的圖示內容不能相同，跨密度也算。
+# lint 要編好幾個小時才會跑到，先在這裡擋下。
+seen = {}
+for p in written:
+    if p.parent.name.startswith(("drawable", "mipmap")):
+        key = p.read_bytes()
+        if seen.setdefault(key, p).name != p.name:
+            raise SystemExit(f"內容相同的圖示：{seen[key]} 和 {p}")
 
 # 5. 字串：改 grit 的輸出，不改原文。翻譯是用英文原文的雜湊對應的，改原文會讓所有語言退回英文。
 branding = Path(__file__).with_name("timid_strings.py").read_text()

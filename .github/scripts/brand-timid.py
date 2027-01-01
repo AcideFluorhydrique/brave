@@ -430,12 +430,16 @@ for n, c in (("chromelogo16", "#23253F"), ("ic_chrome", "#000000")):
         redraw(p, centered(mono(c)))
 for pat in ("drawable*-nodpi/widget_preview.png",
             "drawable*-nodpi/ic_quick_action_search_and_bookmark_widget_preview.png",
-            "drawable-*/brave_sync_btn_laptop.png", "drawable-*/share_activity_background.png"):
+            "drawable-*/brave_sync_btn_laptop.png"):
     hits = sorted(res.glob(pat))
     if not hits:
         raise SystemExit(f"沒有 {pat}")
     for p in hits:
         replace_orange_lion(p)
+
+# 分享統計用的背景圖，上游從 v1.103 起刪掉了；舊版還有就換
+for p in sorted(res.glob("drawable-*/share_activity_background.png")):
+    replace_orange_lion(p)
 
 # 4. nala 圖示庫：網址列的盾牌按鈕、分頁圖示、設定頁
 nd = nala / "tokens/android/drawable"
